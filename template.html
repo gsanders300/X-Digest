@@ -104,6 +104,35 @@
       white-space: pre-line;
       word-break: break-word;
     }
+    .quoted {
+      margin: -5px 0 15px;
+      padding: 10px 14px;
+      border: 1px solid #dce3ea;
+      border-radius: 8px;
+      color: #3c4043;
+      font-size: 13px;
+      line-height: 1.5;
+    }
+    .quoted-author {
+      margin-bottom: 4px;
+      color: #546e7a;
+      font-weight: bold;
+    }
+    .quoted-text {
+      white-space: pre-line;
+      word-break: break-word;
+    }
+    .more-item {
+      margin: 8px 0 0 12px;
+      font-size: 13px;
+      line-height: 1.4;
+      word-break: break-word;
+    }
+    .more-item a {
+      color: #0077b5;
+      font-weight: bold;
+      text-decoration: none;
+    }
     .link {
       color: #0077b5;
       font-size: 14px;
@@ -204,6 +233,12 @@
       <div class="post">
         {% if post.time_str %}<div class="post-meta">{{ post.time_str }}</div>{% endif %}
         <div class="summary">{{ post.text }}</div>
+        {% if post.quoted %}
+        <div class="quoted">
+          {% if post.quoted.author %}<div class="quoted-author">@{{ post.quoted.author }}</div>{% endif %}
+          <div class="quoted-text">{{ post.quoted.text }}</div>
+        </div>
+        {% endif %}
         <a href="{{ post.url }}" class="link" target="_blank" rel="noopener noreferrer">Read on X &rarr;</a>
 
         {% if post.links %}
@@ -220,6 +255,18 @@
       {% endfor %}
     </div>
     {% endfor %}
+
+    {% if more_posts %}
+    <div class="author-section">
+      <div class="author-heading">More posts ({{ more_posts|length }})</div>
+      {% for post in more_posts %}
+      <div class="more-item">
+        <a href="{{ post.url }}" target="_blank" rel="noopener noreferrer">@{{ post.author }}</a>
+        {{ post.snippet or post.text }}
+      </div>
+      {% endfor %}
+    </div>
+    {% endif %}
 
     {% if usage %}
     <div class="usage">

@@ -2,6 +2,7 @@ import argparse
 import functools
 import html
 import inspect
+import json
 import math
 import os
 import random
@@ -10,6 +11,7 @@ import smtplib
 import sys
 import time
 import unicodedata
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
@@ -27,6 +29,10 @@ HANDLES_FILE = os.environ.get("HANDLES_FILE", "handles.txt")
 # the working directory, so a private repo can run this file from its own root.
 TEMPLATE_PATH = os.environ.get("TEMPLATE_PATH", str(Path(__file__).with_name("template.html")))
 DISPLAY_TZ = os.environ.get("DISPLAY_TZ", "America/New_York")
+# Optional relevance ranking: off without a key. The interests file is user
+# config, read from the working directory like handles.txt.
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+INTERESTS_FILE = os.environ.get("INTERESTS_FILE", "interests.txt")
 
 KVS_STORE_NAME = "x-digest-state"
 KVS_RECORD_KEY = "seen_post_ids"
@@ -52,6 +58,19 @@ MAX_ITEMS_WINDOW_CAP_DAYS = 3
 # Kill a hung actor run platform-side, and never let the client wait forever.
 ACTOR_TIMEOUT_SECONDS = 600
 ACTOR_WAIT_SECONDS = 660
+
+# Curation: each author's best posts appear in full; every other post is
+# listed one line each under "More posts", so nothing is dropped.
+TOP_POSTS_PER_AUTHOR = 3
+SHORT_QUOTE_CHARS = 80  # quote posts shorter than this (URLs removed) go to the list
+SNIPPET_CHARS = 140
+
+GEMINI_MODEL = "gemini-3.5-flash-lite"
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+GEMINI_BATCH_SIZE = 10
+GEMINI_TIMEOUT_SECONDS = 60
+GEMINI_POST_CHARS = 1500  # per-post text sent to the model
+MIN_RELEVANCE = 3  # on a 1-5 scale; lower-scored posts never make top picks
 
 # Sentinel so posts with a missing or unparseable date sort before dated ones.
 _MIN_DT = datetime.min.replace(tzinfo=timezone.utc)
@@ -443,6 +462,7 @@ def parse_post_items(
         "outside_window": 0,
         "emoji_only": 0,
         "excluded_keyword": 0,
+        "no_view_count": 0,
     }
 
     for item in raw_items:
@@ -518,6 +538,28 @@ def parse_post_items(
                 print(f"Ignored item outside the UTC digest window (ID: {pid})")
                 continue
 
+        quoted_data = item.get("quoted_tweet")
+        quoted = None
+        if isinstance(quoted_data, dict):
+            quoted_author = quoted_data.get("author")
+            quoted_author = quoted_author if isinstance(quoted_author, dict) else {}
+            quoted = {
+                "author": quoted_author.get("username") or quoted_author.get("userName") or "",
+                "text": html.unescape(fix_mojibake((quoted_data.get("text") or "").strip())),
+            }
+        is_quote = bool(item.get("isQuoteStatus")) or quoted is not None
+
+        # Likes per view, not raw likes: posts are scored once, at scrape time,
+        # and raw likes grow with age.
+        views = item.get("viewCount")
+        if views is None:
+            stats["no_view_count"] += 1
+        try:
+            like_rate = float(item.get("likeCount") or 0) / float(views) if views else 0.0
+        except (TypeError, ValueError, ZeroDivisionError):
+            like_rate = 0.0
+
+        flat = " ".join(text.split())
         new_posts.append({
             "id": pid,
             "author": author,
@@ -526,6 +568,11 @@ def parse_post_items(
             "links": list(dict.fromkeys(valid_links)),
             "created_at": created_at,
             "time_str": format_post_time(created_at),
+            "quoted": quoted,
+            "short_quote": is_quote and len(_URL_RE.sub("", text).strip()) < SHORT_QUOTE_CHARS,
+            "like_rate": like_rate,
+            "snippet": flat if len(flat) <= SNIPPET_CHARS
+            else flat[: SNIPPET_CHARS - 1].rstrip() + "…",
         })
         seen_ids.add(pid)
 
@@ -533,8 +580,8 @@ def parse_post_items(
 
 
 def drift_warnings(stats: dict) -> list[str]:
-    """Warnings for drop reasons that usually mean the actor's output shape
-    changed. Outside-window, emoji-only, and keyword drops are normal and stay in logs."""
+    """Warnings for stats that usually mean the actor's output shape changed.
+    Outside-window, emoji-only, and keyword drops are normal and stay in logs."""
     warnings = []
     if stats.get("unmonitored"):
         warnings.append(
@@ -545,6 +592,11 @@ def drift_warnings(stats: dict) -> list[str]:
         warnings.append(
             f"{stats['bad_timestamp']} scraped item(s) were dropped due to a missing "
             "or unparseable timestamp - the actor's output shape may have changed."
+        )
+    if stats.get("no_view_count"):
+        warnings.append(
+            f"{stats['no_view_count']} post(s) had no view count, so they rank last "
+            "among their author's posts - the actor's output shape may have changed."
         )
     return warnings
 
@@ -569,6 +621,131 @@ def group_posts_by_author(posts: list) -> list:
             "posts": group,
         })
     return result
+
+
+def pick_top_posts(posts: list) -> tuple[list, list]:
+    """Split posts into (top picks, the rest). Each author keeps their
+    TOP_POSTS_PER_AUTHOR best posts, ranked by model relevance when scored,
+    then likes per view. Short quote posts and posts scored below
+    MIN_RELEVANCE never make top picks. The rest is sorted by author, then time."""
+    by_author: dict[str, list] = {}
+    for post in posts:
+        if not post.get("short_quote") and (post.get("relevance") or MIN_RELEVANCE) >= MIN_RELEVANCE:
+            by_author.setdefault(post["author"].lower(), []).append(post)
+
+    top_ids = set()
+    for group in by_author.values():
+        group.sort(
+            key=lambda p: (p.get("relevance") or MIN_RELEVANCE, p.get("like_rate") or 0.0),
+            reverse=True,
+        )
+        top_ids.update(p["id"] for p in group[:TOP_POSTS_PER_AUTHOR])
+
+    top = [p for p in posts if p["id"] in top_ids]
+    rest = sorted(
+        (p for p in posts if p["id"] not in top_ids),
+        key=lambda p: (p["author"].lower(), p.get("created_at") or _MIN_DT),
+    )
+    return top, rest
+
+
+def _gemini_request(prompt: str) -> str:
+    """Send one prompt to GEMINI_MODEL and return the JSON reply text."""
+    body = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0,
+            "responseMimeType": "application/json",
+            "responseSchema": {
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "index": {"type": "INTEGER"},
+                        "score": {"type": "INTEGER"},
+                    },
+                    "required": ["index", "score"],
+                },
+            },
+        },
+    }
+    # The key goes in a header, not the URL, so it never appears in an error message.
+    request = urllib.request.Request(
+        GEMINI_URL.format(model=GEMINI_MODEL),
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY},
+    )
+    with urllib.request.urlopen(request, timeout=GEMINI_TIMEOUT_SECONDS) as response:
+        reply = json.load(response)
+    parts = reply["candidates"][0]["content"]["parts"]
+    return "".join(p.get("text", "") for p in parts if not p.get("thought"))
+
+
+def _score_batch(batch: list, interests: str) -> dict[int, int]:
+    """Score one batch. Returns {position: 1-5} for the positions the model answered."""
+    entries = []
+    for index, post in enumerate(batch):
+        entry = {"index": index, "author": post["author"], "text": post["text"][:GEMINI_POST_CHARS]}
+        if post.get("quoted"):
+            entry["quoted"] = post["quoted"]["text"][:GEMINI_POST_CHARS]
+        entries.append(entry)
+    prompt = (
+        "Score how well each X post matches the reader's interests, from 1 "
+        "(unrelated) to 5 (squarely on one of them). A post's 'quoted' field is "
+        "the post it quotes. Return one entry per post, using its index.\n\n"
+        f"Reader's interests:\n{interests}\n\n"
+        f"Posts (JSON):\n{json.dumps(entries, ensure_ascii=False)}"
+    )
+    scores = {}
+    for entry in json.loads(_gemini_request(prompt)):
+        if not isinstance(entry, dict):
+            continue
+        index, score = entry.get("index"), entry.get("score")
+        if isinstance(index, int) and isinstance(score, int) \
+                and 0 <= index < len(batch) and 1 <= score <= 5:
+            scores[index] = score
+    return scores
+
+
+def score_posts(posts: list) -> str | None:
+    """Set post["relevance"] (1-5) with Gemini against INTERESTS_FILE.
+
+    Off without GEMINI_API_KEY. Returns a warning when any post goes unscored:
+    the first failed request stops scoring, and unscored posts rank by likes
+    per view, so a model outage never drops a post.
+    """
+    if not GEMINI_API_KEY or not posts:
+        return None
+    try:
+        lines = Path(INTERESTS_FILE).read_text(encoding="utf-8").splitlines()
+    except OSError as e:
+        return f"Relevance ranking is off: cannot read {INTERESTS_FILE} ({e})."
+    interests = "\n".join(
+        line.strip() for line in lines if line.strip() and not line.strip().startswith("#")
+    )
+    if not interests:
+        return f"Relevance ranking is off: {INTERESTS_FILE} has no interests in it."
+
+    scored = 0
+    error = ""
+    try:
+        for start in range(0, len(posts), GEMINI_BATCH_SIZE):
+            batch = posts[start : start + GEMINI_BATCH_SIZE]
+            scores = _score_batch(batch, interests)
+            for index, post in enumerate(batch):
+                # A 1-item request for any post the batch reply missed.
+                score = scores.get(index) or _score_batch([post], interests).get(0)
+                if score:
+                    post["relevance"] = score
+                    scored += 1
+    except Exception as e:
+        error = f" ({type(e).__name__}: {e})"
+    if scored < len(posts):
+        return (
+            f"Relevance scores are missing for {len(posts) - scored} of {len(posts)} "
+            f"posts{error}; those posts are ranked by likes per view."
+        )
+    return None
 
 
 def _field(obj, snake: str, camel: str):
@@ -618,6 +795,7 @@ def render_html_template(
     started_str: str | None = None,
     completed_str: str | None = None,
     window_str: str | None = None,
+    more_posts: list | None = None,
 ) -> str:
     template_file = Path(TEMPLATE_PATH)
     if not template_file.exists():
@@ -639,6 +817,7 @@ def render_html_template(
         started_str=started_str,
         completed_str=completed_str,
         window_str=window_str,
+        more_posts=more_posts or [],
     )
 
 
@@ -652,6 +831,7 @@ def build_plain_digest(
     started_str: str | None = None,
     completed_str: str | None = None,
     window_str: str | None = None,
+    more_posts: list | None = None,
 ) -> str:
     lines = ["X Daily Digest", format_digest_date(today_str), ""]
 
@@ -677,6 +857,10 @@ def build_plain_digest(
             lines.append(f"-- @{group['author']} --")
             for post in group["posts"]:
                 lines.append(f"  {post['text']}")
+                quoted = post.get("quoted")
+                if quoted:
+                    by = f"@{quoted['author']}: " if quoted["author"] else ""
+                    lines.append(f"  > {by}{quoted['text']}")
                 if post["time_str"]:
                     lines.append(f"  {post['time_str']}")
                 if post["links"]:
@@ -684,6 +868,12 @@ def build_plain_digest(
                     lines += [f"    - {link}" for link in post["links"]]
                 lines.append(f"  {post['url']}")
                 lines.append("")
+        if more_posts:
+            lines.append(f"-- More posts ({len(more_posts)}) --")
+            for post in more_posts:
+                lines.append(f"  @{post['author']}: {post.get('snippet') or post['text']}")
+                lines.append(f"  {post['url']}")
+            lines.append("")
     elif not scrape_error:
         lines += [
             "No new posts from the monitored X accounts in the scanned window.",
@@ -735,7 +925,8 @@ def send_email(
         today_str = datetime.now(display_timezone()).strftime("%Y-%m-%d")
     if not subject_label:
         subject_label = today_str
-    author_groups = group_posts_by_author(posts)
+    top_posts, more_posts = pick_top_posts(posts)
+    author_groups = group_posts_by_author(top_posts)
     completed_at = datetime.now(display_timezone())
     started_str = format_job_time(job_start) if job_start else None
     completed_str = format_job_time(completed_at)
@@ -758,6 +949,7 @@ def send_email(
                 started_str,
                 completed_str,
                 window_str,
+                more_posts,
             )
         )
         msg.add_alternative(
@@ -771,6 +963,7 @@ def send_email(
                 started_str,
                 completed_str,
                 window_str,
+                more_posts,
             ),
             subtype="html",
         )
@@ -953,13 +1146,19 @@ def main():
         scrape_error = f"{type(e).__name__}: {e}"
         print(f"Error: Scrape or fetch failed: {scrape_error}")
 
-    # 3. Account usage for the email footer
+    # 3. Optional relevance scores for ranking. A failure only adds a warning.
+    relevance_warning = score_posts(new_posts)
+    if relevance_warning:
+        print(f"Warning: {relevance_warning}")
+        warnings.append(relevance_warning)
+
+    # 4. Account usage for the email footer
     usage, usage_warning = fetch_apify_usage(client)
     if usage_warning:
         print(f"Warning: {usage_warning}")
         warnings.append(usage_warning)
 
-    # 4. Deliver & Persist. The digest is sent on every run, even with no posts,
+    # 5. Deliver & Persist. The digest is sent on every run, even with no posts,
     # so the Apify usage footer stays visible.
     sent = send_email(
         new_posts,

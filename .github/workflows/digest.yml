@@ -38,6 +38,7 @@ jobs:
           GMAIL_USER: ${{ secrets.GMAIL_USER }}
           GMAIL_APP_PASS: ${{ secrets.GMAIL_APP_PASS }}
           RECIPIENT_EMAIL: ${{ secrets.RECIPIENT_EMAIL }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           # Passed via env (not inline interpolation) to avoid shell injection.
           DATASET_ID: ${{ github.event.client_payload.dataset_id || inputs.dataset_id }}
         run: |

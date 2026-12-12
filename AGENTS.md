@@ -52,6 +52,9 @@ bad names fall back to UTC). GitHub secret names match exactly. `GMAIL_APP_PASS`
 app password, not the account password. `HANDLES_FILE` resolves against the working
 directory (user config); `TEMPLATE_PATH` defaults to `template.html` beside `digest.py`
 (ships with the code). Keep that split: the private repo depends on it.
+`GEMINI_API_KEY` (optional, never validated up front) turns on relevance ranking against
+`INTERESTS_FILE` (default `interests.txt`, working directory like `HANDLES_FILE`). The
+public repo ships no `interests.txt`: the owner's lives in the private repo.
 
 ## State and de-duplication
 
@@ -133,14 +136,32 @@ All state lives in a **named Apify key-value store**, not in the repo: store
   `Posts scanned: Sep 20, 6:00 AM - 12:00 PM EDT (6.0 h)` line plus job
   `Started`/`Completed` times. Pinned-day runs label with the date, unfiltered replays with
   `replay` / "No window filter (replayed dataset)".
-- Posts render grouped by author, author order shuffled every run, oldest post first inside a
-  group. `group_posts_by_author` builds that structure; the template iterates `author_groups`,
-  not `posts` (`posts` is still passed, but only for counts/empty checks).
-- Template context: `posts`, `author_groups`, `today_str`, `today_display`, `scrape_error`,
-  `warnings` (a **list** of strings — cap hit, shape drift, usage fetch failure, first-run
-  notice), `usage`, `started_str`, `completed_str`, `window_str` (the "Posts scanned"
-  interval). `build_plain_digest` mirrors the HTML — change both or the text part silently
-  drifts.
+- Curation never drops a post. `send_email` calls `pick_top_posts`: each author's best
+  `TOP_POSTS_PER_AUTHOR` (3) render in full, everything else goes to a one-line
+  "More posts" list. Rank is `relevance` (when scored), then `like_rate` (likes per view).
+  Don't rank by raw likes: each post is scored once at scrape time, and on real data raw
+  likes at 6-8 h old ran 2.5x those at 0-2 h while likes per view stayed flat. Quote posts
+  under `SHORT_QUOTE_CHARS` of own text (URLs removed) and posts scored below
+  `MIN_RELEVANCE` always go to the list. All posts are still marked seen.
+- `score_posts` (optional, `GEMINI_API_KEY`) sends posts to `GEMINI_MODEL` over plain
+  `urllib` (no SDK dependency) in batches of 10 keyed by position, with a 1-item request for
+  any position the reply misses. The key goes in the `x-goog-api-key` header, never the URL.
+  The first failed request stops scoring; unscored posts rank as `MIN_RELEVANCE`, and a
+  yellow warning names the error. It runs outside the scrape `try` so a model failure can
+  never become a scrape error. Free-tier limits are per Google project and visible only in
+  AI Studio: don't quote numbers.
+- Quote posts carry `quoted` (`author`, `text` from `quoted_tweet`, mojibake-fixed and
+  unescaped like the post text). A post item missing `viewCount` counts as `no_view_count`,
+  which `drift_warnings` reports.
+- Top picks render grouped by author, author order shuffled every run, oldest post first
+  inside a group. `group_posts_by_author` builds that structure from the top picks; the
+  template iterates `author_groups` and `more_posts`, not `posts` (`posts` is still passed,
+  but only for counts/empty checks). The subject counts all new posts.
+- Template context: `posts`, `author_groups`, `more_posts`, `today_str`, `today_display`,
+  `scrape_error`, `warnings` (a **list** of strings — cap hit, shape drift, usage fetch
+  failure, relevance scoring failure, first-run notice), `usage`, `started_str`,
+  `completed_str`, `window_str` (the "Posts scanned" interval). `build_plain_digest`
+  mirrors the HTML — change both or the text part silently drifts.
 - Apify cost footer comes from `client.user().limits()`: `current.monthly_usage_usd` and
   `limits.max_monthly_usage_usd`. apify-client 3.x returns pydantic models, older 1.x/2.x
   returns plain camelCase dicts, and `pyproject.toml` allows `>=1.8.0,<4` — hence the
@@ -163,7 +184,8 @@ that way).
 
 `.github/workflows/private-digest.yml` is the `workflow_call` workflow the owner's private
 repo runs live. The caller keeps the triggers and the `concurrency` group and passes the 4
-secrets by name (`secrets: inherit` is documented only within one organization or enterprise). It is called from
+required secrets, plus the optional `GEMINI_API_KEY` (`required: false`, so callers that
+don't pass it keep working), by name (`secrets: inherit` is documented only within one organization or enterprise). It is called from
 `main`, so an edit to it goes live at the next digest **without** the Tests gate: keep its
 inputs (`dataset_id`, `window_date`, `ref`) and secret names stable, and test a change with
 a manual `--dataset-id` replay from the private repo.

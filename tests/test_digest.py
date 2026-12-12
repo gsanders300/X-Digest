@@ -1,8 +1,11 @@
+import io
+import json
 import os
 import re
 import sys
 import tempfile
 import unittest
+import urllib.error
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
@@ -471,6 +474,144 @@ class DigestTests(unittest.TestCase):
                 ", 1 hidden by keyword rules"
             )
         )
+
+    def test_parser_keeps_quoted_post_and_flags_short_quotes(self):
+        quoted = {"author": {"username": "other"}, "text": "Thatâ€™s “it” &amp; 🔥"}
+        items = [
+            {
+                "id": "short", "author": {"username": "user1"}, "text": "So true https://t.co/a",
+                "isQuoteStatus": True, "quoted_tweet": quoted, "likeCount": 5, "viewCount": 100,
+            },
+            {
+                "id": "long", "author": {"username": "user1"}, "text": "word " * 40,
+                "isQuoteStatus": True, "quoted_tweet": quoted, "likeCount": 1, "viewCount": 0,
+            },
+            {"id": "plain", "author": {"username": "user1"}, "text": "Hi"},
+        ]
+
+        posts, stats = digest.parse_post_items(items, set(), allowed_handles={"user1"})
+
+        short, long_, plain = posts
+        self.assertEqual(short["quoted"], {"author": "other", "text": "That’s “it” & 🔥"})
+        self.assertTrue(short["short_quote"])
+        self.assertFalse(long_["short_quote"])
+        self.assertFalse(plain["short_quote"])
+        self.assertIsNone(plain["quoted"])
+        self.assertEqual(short["like_rate"], 0.05)
+        self.assertEqual(long_["like_rate"], 0.0)
+        self.assertEqual(stats["no_view_count"], 1)
+        self.assertEqual(len(long_["snippet"]), digest.SNIPPET_CHARS)
+        self.assertTrue(long_["snippet"].endswith("…"))
+
+    def _post(self, pid, author="user1", **extra):
+        return {
+            "id": pid, "author": author, "text": f"text {pid}", "url": f"https://x.com/{author}/status/{pid}",
+            "links": [], "created_at": None, "time_str": "", "quoted": None,
+            "short_quote": False, "like_rate": 0.0, "snippet": f"text {pid}", **extra,
+        }
+
+    def test_pick_top_posts_caps_each_author_by_like_rate(self):
+        posts = [self._post(str(i), like_rate=i / 100) for i in range(5)]
+        posts.append(self._post("quote", like_rate=1.0, short_quote=True))
+        posts.append(self._post("solo", author="user2"))
+
+        top, rest = digest.pick_top_posts(posts)
+
+        self.assertEqual([p["id"] for p in top], ["2", "3", "4", "solo"])
+        self.assertEqual([p["id"] for p in rest], ["0", "1", "quote"])
+
+    def test_pick_top_posts_ranks_by_relevance_first(self):
+        posts = [
+            self._post("viral-offtopic", like_rate=0.9, relevance=1),
+            self._post("on-topic", like_rate=0.01, relevance=5),
+            self._post("unscored", like_rate=0.5),
+            self._post("loose", like_rate=0.2, relevance=3),
+            self._post("loose-low", like_rate=0.1, relevance=3),
+        ]
+
+        top, rest = digest.pick_top_posts(posts)
+
+        self.assertEqual({p["id"] for p in top}, {"on-topic", "unscored", "loose"})
+        self.assertEqual({p["id"] for p in rest}, {"viral-offtopic", "loose-low"})
+
+    def test_email_bodies_show_quotes_and_more_posts(self):
+        quoted = {"author": "other", "text": "That’s “it” 🔥"}
+        posts = [self._post(str(i), like_rate=i / 100, quoted=quoted) for i in range(4)]
+
+        top, rest = digest.pick_top_posts(posts)
+        groups = digest.group_posts_by_author(top)
+        html = digest.render_html_template(posts, "2026-09-20", groups, more_posts=rest)
+        plain = digest.build_plain_digest(posts, "2026-09-20", groups, more_posts=rest)
+
+        self.assertIn("That’s “it” 🔥", html)
+        self.assertIn("More posts (1)", html)
+        self.assertIn("https://x.com/user1/status/0", html)
+        self.assertIn("  > @other: That’s “it” 🔥", plain)
+        self.assertIn("-- More posts (1) --", plain)
+        self.assertIn("  @user1: text 0", plain)
+        self.assertEqual(
+            digest.subject_line(posts, None, "w"), "X Digest - 4 New Posts (w)"
+        )
+
+    def _gemini_reply(self, scores):
+        text = json.dumps([{"index": i, "score": s} for i, s in scores.items()])
+        body = {"candidates": [{"content": {"parts": [{"text": text}]}}]}
+        return io.BytesIO(json.dumps(body).encode("utf-8"))
+
+    def _score(self, posts, urlopen, interests="# comment\nAI models\n"):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "interests.txt")
+            path.write_text(interests, encoding="utf-8")
+            with mock.patch.multiple(digest, GEMINI_API_KEY="key", INTERESTS_FILE=str(path)), \
+                    mock.patch("urllib.request.urlopen", urlopen):
+                return digest.score_posts(posts)
+
+    def test_score_posts_batches_and_retries_missed_posts(self):
+        posts = [self._post(str(i)) for i in range(12)]
+        replies = [
+            self._gemini_reply({i: 4 for i in range(10) if i != 3}),  # misses index 3
+            self._gemini_reply({0: 2}),  # 1-item retry for post 3
+            self._gemini_reply({0: 5, 1: 9}),  # 9 is out of range
+            self._gemini_reply({0: 1}),  # 1-item retry for post 11
+        ]
+        urlopen = mock.Mock(side_effect=replies)
+
+        warning = self._score(posts, urlopen)
+
+        self.assertIsNone(warning)
+        self.assertEqual(urlopen.call_count, 4)
+        self.assertEqual([p["relevance"] for p in posts[:4]], [4, 4, 4, 2])
+        self.assertEqual([p["relevance"] for p in posts[10:]], [5, 1])
+        request = urlopen.call_args_list[0].args[0]
+        self.assertEqual(request.get_header("X-goog-api-key"), "key")
+        self.assertNotIn("key", request.full_url)
+        prompt = json.loads(request.data)["contents"][0]["parts"][0]["text"]
+        self.assertIn("AI models", prompt)
+        self.assertNotIn("# comment", prompt)
+
+    def test_score_posts_failure_warns_and_keeps_every_post(self):
+        posts = [self._post(str(i)) for i in range(3)]
+        urlopen = mock.Mock(side_effect=urllib.error.URLError("down"))
+
+        warning = self._score(posts, urlopen)
+
+        self.assertIn("missing for 3 of 3 posts", warning)
+        self.assertIn("URLError", warning)
+        self.assertEqual(urlopen.call_count, 1)
+        self.assertFalse(any("relevance" in p for p in posts))
+        top, rest = digest.pick_top_posts(posts)
+        self.assertEqual(len(top) + len(rest), 3)
+
+    def test_score_posts_is_off_without_key_and_warns_without_interests(self):
+        urlopen = mock.Mock()
+        with mock.patch.object(digest, "GEMINI_API_KEY", None), \
+                mock.patch("urllib.request.urlopen", urlopen):
+            self.assertIsNone(digest.score_posts([self._post("1")]))
+        urlopen.assert_not_called()
+
+        warning = self._score([self._post("1")], urlopen, interests="# only a comment\n")
+        self.assertIn("no interests", warning)
+        urlopen.assert_not_called()
 
 
 if __name__ == "__main__":

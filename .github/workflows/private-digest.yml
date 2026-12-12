@@ -28,6 +28,9 @@ on:
         required: true
       RECIPIENT_EMAIL:
         required: true
+      # Optional: turns on relevance ranking against the caller's interests.txt.
+      GEMINI_API_KEY:
+        required: false
 
 jobs:
   digest:
@@ -73,6 +76,7 @@ jobs:
           GMAIL_USER: ${{ secrets.GMAIL_USER }}
           GMAIL_APP_PASS: ${{ secrets.GMAIL_APP_PASS }}
           RECIPIENT_EMAIL: ${{ secrets.RECIPIENT_EMAIL }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           # Passed via env (not inline interpolation) to avoid shell injection.
           DATASET_ID: ${{ inputs.dataset_id }}
           WINDOW_DATE: ${{ inputs.window_date }}

@@ -27,6 +27,8 @@ This document uses ASD-STE100 Simplified Technical English.
   failed run exits with code 1, so the GitHub Actions run fails.
 - **Tolerant parser.** The parser accepts many field names and timestamp formats from the
   scraper. It counts the items that it removes and warns about format changes.
+- **Top picks.** The email shows the best three posts of each author in full and lists the
+  other posts on one line each. An optional Gemini step ranks posts by your interests.
 - **Tests.** No-network unit tests run in GitHub Actions on Python 3.11 and 3.14.
 
 ## Current status
@@ -356,6 +358,52 @@ The program puts a maximum of eight handles in one search term. It creates more 
 terms when the file has more than eight handles. The item budget applies to all search
 terms together.
 
+## Top picks
+
+The email shows a maximum of three posts from each author in full (`TOP_POSTS_PER_AUTHOR`
+in `digest.py`). The other posts go to a `More posts` list at the end of the email, with
+one line of text and a link for each post. The program does not remove a post at this
+step.
+
+The program puts the posts of each author in sequence by likes per view. It does not use
+the raw number of likes, because the program gets each post only one time, and an older
+post has more time to get likes.
+
+A quote post with less than 80 characters of its own text (`SHORT_QUOTE_CHARS`) always
+goes to the list. A quote post in full shows the text of the quoted post below its own
+text.
+
+### Relevance ranking (optional)
+
+Set `GEMINI_API_KEY` to rank posts by your interests before the program selects the top
+picks. The program sends the posts to `gemini-3.5-flash-lite` in groups of 10. The model
+gives each post a score from 1 (not related) to 5 (directly related) against the interests
+file. The program then does these actions:
+
+- It puts the posts of each author in sequence by score, and then by likes per view.
+- It puts a post with a score less than 3 (`MIN_RELEVANCE`) in the list, not in full.
+- It sends a second request for one post when the model does not score it.
+
+The default interests file is `interests.txt` in the working folder. Write one interest on
+each line. The program ignores empty lines and lines that start with `#`. Example:
+
+```text
+# Topics to show in full
+New AI model releases and benchmark results
+AI safety research
+Robotics hardware
+```
+
+If a request fails, the program stops the scoring and adds a yellow warning. The posts
+without a score get the rank of a score of 3, so the email still contains all posts.
+Without `GEMINI_API_KEY`, the program does not score posts and does not read the interests
+file.
+
+Each run sends one request for each 10 posts, plus one request for each post that the
+model does not score. Rate limits apply to each Google Cloud project, not to each key.
+Before you use a key that another job also uses, look at the limits of the project in
+Google AI Studio.
+
 ## Environment variables
 
 | Variable | Required | Default | Purpose |
@@ -367,6 +415,8 @@ terms together.
 | `HANDLES_FILE` | No | `handles.txt` | Sets the path of the handle file. |
 | `TEMPLATE_PATH` | No | `template.html` in the folder of `digest.py` | Sets the path of the Jinja2 HTML template. |
 | `DISPLAY_TZ` | No | `America/New_York` | Sets the time zone for email dates and times. |
+| `GEMINI_API_KEY` | No | None | Turns on relevance ranking (see [Top picks](#top-picks)). |
+| `INTERESTS_FILE` | No | `interests.txt` | Sets the path of the interests file for relevance ranking. |
 
 `digest.py` reads the process environment. It does not load `.env` directly. Use
 `uv run --env-file .env` for a local run. GitHub Actions supplies the required values
@@ -426,7 +476,8 @@ The email contains these parts:
 | Red scraper-error banner | A collection step failed |
 | Yellow warning banner | One or more warnings exist |
 | Grey no-post notice | There are no new posts and no scraper error |
-| Author sections | There are new posts |
+| Author sections with the top picks | There are new posts |
+| `More posts` list | Some posts are not top picks |
 | Apify usage bar | Apify usage data is available |
 
 The header shows the job start time, the job completion time, and a `Posts scanned` line
@@ -441,11 +492,15 @@ The yellow warning banner can contain these entries:
 - The scrape returned the full item budget. Posts can be missing.
 - The scrape returned zero items. The scan window did not move forward.
 - Items were removed for an unknown author or an invalid timestamp.
+- Posts had no view count, so the top picks can be wrong.
+- Relevance scores are missing for some posts.
 - The Apify usage data is not available.
 - The run was a first run with a 24-hour window.
 
-The program puts all posts from one author in one section. It puts the oldest post first
-in each section. It changes the sequence of author sections on each run.
+The program puts the top picks from one author in one section (see
+[Top picks](#top-picks)). It puts the oldest post first in each section. It changes the
+sequence of author sections on each run. The `More posts` list is in sequence by author,
+and then by time.
 
 The usage bar has these colors:
 
@@ -548,12 +603,13 @@ need your computer.
 3. Go to the **Actions** tab of your fork. GitHub does not run the workflows of a fork
    until you enable them. Select the button that enables the workflows.
 4. Go to **Settings > Secrets and variables > Actions**. Select **New repository
-   secret**. Add these four secrets, with the values from steps 3 to 5 of the
+   secret**. Add these secrets, with the values from steps 3 to 5 of the
    [Quick start](#quick-start):
    - `APIFY_TOKEN`
    - `GMAIL_USER`
    - `GMAIL_APP_PASS`
    - `RECIPIENT_EMAIL`
+   - `GEMINI_API_KEY` (optional, for relevance ranking; see [Top picks](#top-picks))
 5. Optional: to change `DISPLAY_TZ` or `HANDLES_FILE`, add the variable to the `env`
    block of the **Run digest script** step in `.github/workflows/digest.yml`. Example:
 
@@ -685,7 +741,10 @@ reads `template.html` from the folder of `digest.py`.
    ```
 
 3. Add the four secrets to the private repository (see step 4 of
-   [Set up the workflow](#set-up-the-workflow)).
+   [Set up the workflow](#set-up-the-workflow)). For relevance ranking, also add a
+   `GEMINI_API_KEY` secret, add the line
+   `GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}` under `secrets:`, and put your
+   `interests.txt` in the root folder (see [Top picks](#top-picks)).
 4. Start a run manually to test the setup (see
    [Start a run manually](#start-a-run-manually)). To run on a timer, see
    [Run on a timer](#run-on-a-timer). Use the name of the private repository in the
@@ -808,7 +867,8 @@ The repository does not have a formatter, a linter, or a type checker.
 | Name | Type | Content |
 | --- | --- | --- |
 | `posts` | List | The accepted new posts |
-| `author_groups` | List | The accepted posts grouped by author |
+| `author_groups` | List | The top picks grouped by author |
+| `more_posts` | List | The posts that are not top picks |
 | `today_str` | String | The digest date in `YYYY-MM-DD` format |
 | `today_display` | String | The digest date in long format |
 | `scrape_error` | String or `None` | The collection error |
@@ -829,6 +889,11 @@ Each item in `posts` has these keys:
 | `links` | The unique links from the post |
 | `created_at` | The parsed timestamp |
 | `time_str` | The display-zone timestamp |
+| `quoted` | `author` and `text` of the quoted post, or `None` |
+| `short_quote` | `True` for a quote post with less than 80 characters of its own text |
+| `like_rate` | Likes per view at scrape time |
+| `snippet` | The text on one line, a maximum of 140 characters |
+| `relevance` | The model score from 1 to 5. Only scored posts have this key. |
 
 Each item in `author_groups` has `author`, `profile_url`, and `posts` keys.
 
@@ -863,6 +928,7 @@ access adapt to the installed version.
 | `digest.py` | Runs the complete digest job. |
 | `handles.txt` | Lists the monitored X handles. The file has an example list. |
 | `template.html` | Defines the HTML email. |
+| `interests.txt` | Lists your interests for relevance ranking. Optional, and not in this repository. |
 | `tests/test_digest.py` | Contains the no-network unit tests. |
 | `.github/workflows/digest.yml` | Runs the job in GitHub Actions. |
 | `.github/workflows/tests.yml` | Runs the tests in GitHub Actions. |
@@ -893,6 +959,8 @@ access adapt to the installed version.
 | The email has a yellow banner. | A warning occurred. | Read the warning entries. |
 | The email warns about the item budget. | The scrape returned the full budget. | Posts can be missing. Increase the run frequency, or accept the limit. |
 | The email warns about removed items. | The actor result format changed. | Examine the dataset items and update `parse_post_items`. |
+| The email warns that relevance scores are missing. | A Gemini request failed, for example at a rate limit. | Read the error in the warning. The posts without a score are ranked by likes per view. |
+| `Relevance ranking is off` in the email | `GEMINI_API_KEY` is set, but the interests file is missing or empty. | Add `interests.txt` to the working folder, or set `INTERESTS_FILE`. |
 | The log says `Ignored item outside the UTC digest window`. | The dataset contains a post outside the scan window. | No action is necessary for the overlap. Use `--window-date` for old datasets. |
 | The displayed time is not correct. | `DISPLAY_TZ` is missing or not valid. | Use an IANA time zone name such as `America/New_York`. |
 
