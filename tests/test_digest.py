@@ -492,7 +492,10 @@ class DigestTests(unittest.TestCase):
         posts, stats = digest.parse_post_items(items, set(), allowed_handles={"user1"})
 
         short, long_, plain = posts
-        self.assertEqual(short["quoted"], {"author": "other", "text": "That’s “it” & 🔥"})
+        self.assertEqual(
+            short["quoted"],
+            {"author": "other", "text": "That’s “it” & 🔥", "snippet": "That’s “it” & 🔥"},
+        )
         self.assertTrue(short["short_quote"])
         self.assertFalse(long_["short_quote"])
         self.assertFalse(plain["short_quote"])
@@ -535,7 +538,7 @@ class DigestTests(unittest.TestCase):
         self.assertEqual({p["id"] for p in rest}, {"viral-offtopic", "loose-low"})
 
     def test_email_bodies_show_quotes_and_more_posts(self):
-        quoted = {"author": "other", "text": "That’s “it” 🔥"}
+        quoted = {"author": "other", "text": "That’s “it” 🔥", "snippet": "That’s “it” 🔥"}
         posts = [self._post(str(i), like_rate=i / 100, quoted=quoted) for i in range(4)]
 
         top, rest = digest.pick_top_posts(posts)
@@ -548,7 +551,8 @@ class DigestTests(unittest.TestCase):
         self.assertIn("https://x.com/user1/status/0", html)
         self.assertIn("  > @other: That’s “it” 🔥", plain)
         self.assertIn("-- More posts (1) --", plain)
-        self.assertIn("  @user1: text 0", plain)
+        self.assertIn("  @user1: text 0 (quoting @other: That’s “it” 🔥)", plain)
+        self.assertIn("(quoting @other: That’s “it” 🔥)</span>", html)
         self.assertEqual(
             digest.subject_line(posts, None, "w"), "X Digest - 4 New Posts (w)"
         )
@@ -611,6 +615,8 @@ class DigestTests(unittest.TestCase):
 
         warning = self._score([self._post("1")], urlopen, interests="# only a comment\n")
         self.assertIn("no interests", warning)
+        # Short quotes never make top picks, so they are not worth a request.
+        self.assertIsNone(self._score([self._post("q", short_quote=True)], urlopen))
         urlopen.assert_not_called()
 
 

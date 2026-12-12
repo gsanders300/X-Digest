@@ -145,13 +145,14 @@ All state lives in a **named Apify key-value store**, not in the repo: store
   `MIN_RELEVANCE` always go to the list. All posts are still marked seen.
 - `score_posts` (optional, `GEMINI_API_KEY`) sends posts to `GEMINI_MODEL` over plain
   `urllib` (no SDK dependency) in batches of 10 keyed by position, with a 1-item request for
-  any position the reply misses. The key goes in the `x-goog-api-key` header, never the URL.
+  any position the reply misses. Short quotes are never sent (they can't be top picks).
+  The key goes in the `x-goog-api-key` header, never the URL.
   The first failed request stops scoring; unscored posts rank as `MIN_RELEVANCE`, and a
   yellow warning names the error. It runs outside the scrape `try` so a model failure can
   never become a scrape error. Free-tier limits are per Google project and visible only in
   AI Studio: don't quote numbers.
-- Quote posts carry `quoted` (`author`, `text` from `quoted_tweet`, mojibake-fixed and
-  unescaped like the post text). A post item missing `viewCount` counts as `no_view_count`,
+- Quote posts carry `quoted` (`author`, `text`, `snippet` from `quoted_tweet`,
+  mojibake-fixed and unescaped like the post text); list lines show the quoted snippet. A post item missing `viewCount` counts as `no_view_count`,
   which `drift_warnings` reports.
 - Top picks render grouped by author, author order shuffled every run, oldest post first
   inside a group. `group_posts_by_author` builds that structure from the top picks; the

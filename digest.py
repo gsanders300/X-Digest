@@ -442,6 +442,12 @@ def is_emoji_only(text: str) -> bool:
     )
 
 
+def one_line(text: str) -> str:
+    """Text on one line, cut to SNIPPET_CHARS, for the "More posts" list."""
+    flat = " ".join(text.split())
+    return flat if len(flat) <= SNIPPET_CHARS else flat[: SNIPPET_CHARS - 1].rstrip() + "…"
+
+
 def parse_post_items(
     raw_items: list,
     seen_ids: set,
@@ -543,9 +549,11 @@ def parse_post_items(
         if isinstance(quoted_data, dict):
             quoted_author = quoted_data.get("author")
             quoted_author = quoted_author if isinstance(quoted_author, dict) else {}
+            quoted_text = html.unescape(fix_mojibake((quoted_data.get("text") or "").strip()))
             quoted = {
                 "author": quoted_author.get("username") or quoted_author.get("userName") or "",
-                "text": html.unescape(fix_mojibake((quoted_data.get("text") or "").strip())),
+                "text": quoted_text,
+                "snippet": one_line(quoted_text),
             }
         is_quote = bool(item.get("isQuoteStatus")) or quoted is not None
 
@@ -559,7 +567,6 @@ def parse_post_items(
         except (TypeError, ValueError, ZeroDivisionError):
             like_rate = 0.0
 
-        flat = " ".join(text.split())
         new_posts.append({
             "id": pid,
             "author": author,
@@ -571,8 +578,7 @@ def parse_post_items(
             "quoted": quoted,
             "short_quote": is_quote and len(_URL_RE.sub("", text).strip()) < SHORT_QUOTE_CHARS,
             "like_rate": like_rate,
-            "snippet": flat if len(flat) <= SNIPPET_CHARS
-            else flat[: SNIPPET_CHARS - 1].rstrip() + "…",
+            "snippet": one_line(text),
         })
         seen_ids.add(pid)
 
@@ -710,10 +716,12 @@ def _score_batch(batch: list, interests: str) -> dict[int, int]:
 def score_posts(posts: list) -> str | None:
     """Set post["relevance"] (1-5) with Gemini against INTERESTS_FILE.
 
-    Off without GEMINI_API_KEY. Returns a warning when any post goes unscored:
-    the first failed request stops scoring, and unscored posts rank by likes
-    per view, so a model outage never drops a post.
+    Off without GEMINI_API_KEY. Short quote posts are skipped: they never make
+    top picks. Returns a warning when any post goes unscored: the first failed
+    request stops scoring, and unscored posts rank by likes per view, so a
+    model outage never drops a post.
     """
+    posts = [p for p in posts if not p.get("short_quote")]
     if not GEMINI_API_KEY or not posts:
         return None
     try:
@@ -871,7 +879,12 @@ def build_plain_digest(
         if more_posts:
             lines.append(f"-- More posts ({len(more_posts)}) --")
             for post in more_posts:
-                lines.append(f"  @{post['author']}: {post.get('snippet') or post['text']}")
+                line = f"  @{post['author']}: {post.get('snippet') or post['text']}"
+                quoted = post.get("quoted")
+                if quoted:
+                    who = f"@{quoted['author']}" if quoted["author"] else "a post"
+                    line += f" (quoting {who}: {quoted['snippet']})"
+                lines.append(line)
                 lines.append(f"  {post['url']}")
             lines.append("")
     elif not scrape_error:

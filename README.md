@@ -371,7 +371,7 @@ post has more time to get likes.
 
 A quote post with less than 80 characters of its own text (`SHORT_QUOTE_CHARS`) always
 goes to the list. A quote post in full shows the text of the quoted post below its own
-text.
+text. A quote post in the list shows the start of the quoted post after its own text.
 
 ### Relevance ranking (optional)
 
@@ -383,6 +383,7 @@ file. The program then does these actions:
 - It puts the posts of each author in sequence by score, and then by likes per view.
 - It puts a post with a score less than 3 (`MIN_RELEVANCE`) in the list, not in full.
 - It sends a second request for one post when the model does not score it.
+- It does not send short quote posts, because they always go to the list.
 
 The default interests file is `interests.txt` in the working folder. Write one interest on
 each line. The program ignores empty lines and lines that start with `#`. Example:
@@ -889,7 +890,7 @@ Each item in `posts` has these keys:
 | `links` | The unique links from the post |
 | `created_at` | The parsed timestamp |
 | `time_str` | The display-zone timestamp |
-| `quoted` | `author` and `text` of the quoted post, or `None` |
+| `quoted` | `author`, `text`, and `snippet` of the quoted post, or `None` |
 | `short_quote` | `True` for a quote post with less than 80 characters of its own text |
 | `like_rate` | Likes per view at scrape time |
 | `snippet` | The text on one line, a maximum of 140 characters |

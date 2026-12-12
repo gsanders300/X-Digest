@@ -128,6 +128,9 @@
       line-height: 1.4;
       word-break: break-word;
     }
+    .more-quoted {
+      color: #546e7a;
+    }
     .more-item a {
       color: #0077b5;
       font-weight: bold;
@@ -263,6 +266,7 @@
       <div class="more-item">
         <a href="{{ post.url }}" target="_blank" rel="noopener noreferrer">@{{ post.author }}</a>
         {{ post.snippet or post.text }}
+        {% if post.quoted %}<span class="more-quoted">(quoting {{ '@' ~ post.quoted.author if post.quoted.author else 'a post' }}: {{ post.quoted.snippet }})</span>{% endif %}
       </div>
       {% endfor %}
     </div>
