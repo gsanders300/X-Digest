@@ -244,6 +244,8 @@ previous 24 hours and adds a notice to the email.
 The window moves forward only after a clean run. A clean run sent the email and had no
 collection error. A run with zero new posts is a clean run and moves the window forward.
 A failed run does not move the window, and the next run scans the same interval again.
+A run where the actor skipped some accounts also does not move the window. The email
+contains the posts that arrived, and the next run scans the interval again.
 
 ### Pinned mode
 
@@ -492,6 +494,8 @@ The yellow warning banner can contain these entries:
 
 - The scrape returned the full item budget. Posts can be missing.
 - The scrape returned zero items. The scan window did not move forward.
+- The scraper could not read every account. Posts can be missing. The scan window did
+  not move forward.
 - Items were removed for an unknown author or an invalid timestamp.
 - Posts had no view count, so the top picks can be wrong.
 - Relevance scores are missing for some posts.
@@ -834,6 +838,7 @@ The tests verify these functions:
 - Window interval and subject formatting
 - Actor call with the actor's default build
 - Empty-scrape subject, warning, and scan-window hold
+- Partial-scrape detection, warning, and scan-window hold
 - Long email-header date formatting
 - Eastern start and completion times
 - Source-style HTML layout
