@@ -404,12 +404,38 @@ class DigestTests(unittest.TestCase):
         start = datetime(2026, 9, 20, 6, tzinfo=timezone.utc)
         end = datetime(2026, 9, 20, 12, tzinfo=timezone.utc)
 
-        dataset_id = digest.trigger_apify_scrape(FakeClient(), ["user1"], start, end, 30)
+        dataset_id, unread = digest.trigger_apify_scrape(
+            FakeClient(), ["user1"], start, end, 30
+        )
 
         self.assertEqual(dataset_id, "ds1")
+        self.assertIsNone(unread)
         self.assertNotIn("build", calls[0])
         self.assertNotIn("memory_mbytes", calls[0])
         self.assertEqual(calls[0]["run_input"]["tweetTypes"], {"excludeRetweets": True})
+
+    def test_partial_actor_run_reports_unread_accounts(self):
+        # Shapes from real xquik runs: busy targets give "partial"; a protected
+        # account alone still gives "complete".
+        reports = {"busy": {"outcome": "partial"}, "ok": {"outcome": "complete"}}
+
+        class FakeClient:
+            def key_value_store(self, store_id):
+                return FakeKeyValueStore(reports.get(store_id))
+
+        busy_run = mock.Mock(
+            default_key_value_store_id="busy",
+            status_message="Xquik was busy, so 1 target failed.",
+        )  # apify-client 3.x model
+        ok_run = {"defaultKeyValueStoreId": "ok", "statusMessage": "Finished."}
+        old_build_run = {"defaultKeyValueStoreId": "none", "statusMessage": "Finished."}
+
+        self.assertEqual(
+            digest.unread_accounts_message(FakeClient(), busy_run),
+            "Xquik was busy, so 1 target failed.",
+        )
+        self.assertIsNone(digest.unread_accounts_message(FakeClient(), ok_run))
+        self.assertIsNone(digest.unread_accounts_message(FakeClient(), old_build_run))
 
     def test_subject_flags_empty_scrape_below_scraper_error(self):
         self.assertEqual(
@@ -421,7 +447,9 @@ class DigestTests(unittest.TestCase):
             "X Digest - Scraper Error (replay)",
         )
 
-    def _run_sliding_main(self, raw_items, seen_ids, handles=(["user1"], {})):
+    def _run_sliding_main(
+        self, raw_items, seen_ids, handles=(["user1"], {}), scrape=("ds1", None)
+    ):
         last_end = datetime(2026, 9, 20, 6, tzinfo=timezone.utc)
         env = {
             "APIFY_TOKEN": "t",
@@ -439,7 +467,7 @@ class DigestTests(unittest.TestCase):
                     load_seen_ids=mock.Mock(return_value=seen_ids),
                     load_run_metadata=mock.Mock(return_value={"window_end": last_end}),
                     load_handles=mock.Mock(return_value=handles),
-                    trigger_apify_scrape=mock.Mock(return_value="ds1"),
+                    trigger_apify_scrape=mock.Mock(return_value=scrape),
                     fetch_dataset_items=mock.Mock(return_value=raw_items),
                     fetch_apify_usage=mock.Mock(return_value=(None, None)),
                     send_email=send_email,
@@ -463,6 +491,28 @@ class DigestTests(unittest.TestCase):
 
         self.assertFalse(send_email.call_args.kwargs["scrape_empty"])
         save_run_metadata.assert_called_once()
+
+    def test_partial_scrape_sends_posts_but_does_not_advance_window(self):
+        # Dec 18 2026: 1 post came back while most accounts got HTTP 503; the
+        # advanced window then skipped 16 hours of posts.
+        item = {
+            "id": "1",
+            "author": {"userName": "user1"},
+            "text": "Hello",
+            "createdAt": "2026-09-20T12:00:00Z",
+        }
+        send_email, save_run_metadata = self._run_sliding_main(
+            [item], [], scrape=("ds1", "Xquik was busy, so 1 target failed.")
+        )
+
+        self.assertEqual([post["id"] for post in send_email.call_args.args[0]], ["1"])
+        self.assertTrue(
+            any(
+                "Xquik was busy" in w and "not moved forward" in w
+                for w in send_email.call_args.kwargs["warnings"]
+            )
+        )
+        save_run_metadata.assert_not_called()
 
     def test_keyword_hidden_count_shows_in_scan_window_line(self):
         item = {"id": "1", "author": {"userName": "user1"}, "text": "Church today"}

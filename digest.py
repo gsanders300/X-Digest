@@ -349,7 +349,8 @@ def trigger_apify_scrape(
     window_start: datetime,
     window_end: datetime,
     max_items: int,
-) -> str:
+) -> tuple[str, str | None]:
+    """Run the actor; return (dataset_id, unread_accounts_message(...))."""
     search_terms = build_search_terms(handles, window_start, window_end)
 
     actor_input = {
@@ -389,7 +390,22 @@ def trigger_apify_scrape(
         )
     if not dataset_id:
         raise RuntimeError("Apify actor completed without a default dataset ID")
-    return dataset_id
+    return dataset_id, unread_accounts_message(client, run)
+
+
+def unread_accounts_message(client: ApifyClient, run) -> str | None:
+    """Return the actor's status message when the run skipped some accounts.
+
+    The actor reports SUCCEEDED even when Xquik refused most requests (HTTP 503
+    "busy"). Only its run-report record says so, with outcome "partial"; a
+    protected account alone still reports "complete".
+    """
+    store_id = _field(run, "default_key_value_store_id", "defaultKeyValueStoreId")
+    record = client.key_value_store(store_id).get_record("run-report") if store_id else None
+    report = _field(record, "value", "value") if record else None
+    if not isinstance(report, dict) or report.get("outcome") != "partial":
+        return None
+    return _field(run, "status_message", "statusMessage") or "Run outcome: partial."
 
 
 def fetch_dataset_items(client: ApifyClient, dataset_id: str):
@@ -1109,6 +1125,12 @@ def main():
     new_posts = []
     scrape_error = None
     scrape_empty = False
+    scrape_partial = None  # the actor's message when it skipped some accounts
+    hold_note = (
+        " The scan window was not moved forward, so the next run scans this interval again."
+        if mode == "sliding"
+        else ""
+    )
     try:
         handles, excluded_keywords = load_handles(HANDLES_FILE)
         allowed_handles = {handle.lower() for handle in handles}
@@ -1119,7 +1141,7 @@ def main():
         max_items = max_items_budget(len(handles), window_hours)
         dataset_id = args.dataset_id
         if not dataset_id:
-            dataset_id = trigger_apify_scrape(
+            dataset_id, scrape_partial = trigger_apify_scrape(
                 client, handles, window_start, window_end, max_items
             )
 
@@ -1127,17 +1149,16 @@ def main():
         # A broken actor build returns an empty dataset and still reports
         # SUCCEEDED, which looks exactly like a quiet window. Flag it.
         scrape_empty = not raw_posts
-        if scrape_empty:
-            empty_warning = (
-                "The scraper returned no items at all. A quiet window can do this, "
-                "but repeated empty runs usually mean the Apify actor is broken."
+        if scrape_partial:
+            warnings.append(
+                "The scraper could not read every account, so posts may be missing. "
+                f"Actor said: {scrape_partial}{hold_note}"
             )
-            if mode == "sliding":
-                empty_warning += (
-                    " The scan window was not moved forward, so the next run scans "
-                    "this interval again."
-                )
-            warnings.append(empty_warning)
+        elif scrape_empty:
+            warnings.append(
+                "The scraper returned no items at all. A quiet window can do this, "
+                f"but repeated empty runs usually mean the Apify actor is broken.{hold_note}"
+            )
         elif not args.dataset_id and len(raw_posts) >= max_items:
             warnings.append(
                 f"The scrape returned the full result cap of {max_items} items; "
@@ -1188,7 +1209,7 @@ def main():
     # Persist. Seen IDs advance only when there are new posts; the scan-window
     # metadata advances on every clean sliding run - including zero-post runs -
     # or the same interval would be re-scanned forever. Failed sends, scrape
-    # errors, and empty scrapes do not advance it, so that interval is
+    # errors, and empty or partial scrapes do not advance it, so that interval is
     # re-scanned next run (after an actor outage, the fixed run backfills it).
     save_failed = False
     if sent:
@@ -1200,7 +1221,9 @@ def main():
                 )
             else:
                 print("No new posts.")
-            if mode == "sliding" and scrape_empty:
+            if mode == "sliding" and scrape_partial:
+                print("Scan window not advanced: the scraper skipped some accounts.")
+            elif mode == "sliding" and scrape_empty:
                 print("Scan window not advanced: the scraper returned no items.")
             elif mode == "sliding" and not scrape_error:
                 save_run_metadata(

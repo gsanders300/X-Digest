@@ -75,6 +75,13 @@ All state lives in a **named Apify key-value store**, not in the repo: store
   returns zero items for a genuinely quiet window (no placeholder row), so a quiet window
   holds too and the next run rescans it. Such runs get a
   `Scraper Returned Nothing` subject and a warning but still exit 0.
+- It also does not advance on a **partial** scrape (`scrape_partial`): the actor's
+  `run-report` record (in the run's default key-value store) has `outcome: "partial"` when
+  some accounts went unread, usually Xquik answering HTTP 503 "busy". The actor still
+  reports SUCCEEDED. `unread_accounts_message` reads the record. The posts that did arrive
+  are sent and marked seen, a warning quotes the actor's status message, and the next run
+  rescans the interval. A protected account alone reports `"complete"`. Before v1.5.1, a
+  1-post partial run on 2026-12-18 advanced the window and skipped 16 hours of posts.
 - Re-running after a successful send produces a "No New Posts" email covering a short window
   — the second run is not a no-op bug. To force a resend of an interval, clear or edit the
   `run_metadata` record (and if needed `seen_post_ids`) in the Apify console.

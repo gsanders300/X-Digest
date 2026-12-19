@@ -958,6 +958,7 @@ access adapt to the installed version.
 | `Email attempt 1/3 failed` | An SMTP or network error occurred. | Wait for the automatic retry. |
 | The email has a red banner. | A collection step failed. | Read the banner and examine the actor or dataset. |
 | The email has a yellow banner. | A warning occurred. | Read the warning entries. |
+| The email warns that the scraper could not read every account. | The actor skipped some accounts, usually because Xquik was busy (HTTP 503). The actor run still shows `SUCCEEDED`. | No action is necessary. The window holds, so the next run scans the interval again. If the warning repeats for a day, examine the actor runs in the Apify console. |
 | The email warns about the item budget. | The scrape returned the full budget. | Posts can be missing. Increase the run frequency, or accept the limit. |
 | The email warns about removed items. | The actor result format changed. | Examine the dataset items and update `parse_post_items`. |
 | The email warns that relevance scores are missing. | A Gemini request failed, for example at a rate limit. | Read the error in the warning. The posts without a score are ranked by likes per view. |
