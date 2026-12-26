@@ -1,3 +1,4 @@
+import base64
 import io
 import json
 import os
@@ -13,16 +14,34 @@ from unittest import mock
 import digest
 
 
-class FakeKeyValueStore:
-    def __init__(self, value=None):
-        self.value = value
+class FakeStateStore:
+    def __init__(self, state=None):
+        self.state = state
         self.saved = None
 
-    def get_record(self, _key):
-        return {"value": self.value} if self.value is not None else None
+    def load(self):
+        return self.state
 
-    def set_record(self, _key, value):
-        self.saved = value
+    def save(self, state):
+        self.saved = state
+
+
+def _json_response(payload, status=200):
+    raw = json.dumps(payload).encode("utf-8")
+    resp = io.BytesIO(raw)
+    resp.status = status
+    return resp
+
+
+def _http_error(code, payload=None, headers=None, reason="Error"):
+    raw = json.dumps(payload).encode("utf-8") if payload is not None else b""
+    return urllib.error.HTTPError(
+        url="https://api.twitterapis.com/test",
+        code=code,
+        msg=reason,
+        hdrs=headers or {},
+        fp=io.BytesIO(raw),
+    )
 
 
 class DigestTests(unittest.TestCase):
@@ -34,20 +53,29 @@ class DigestTests(unittest.TestCase):
         self.assertEqual(start, datetime(2026, 9, 19, tzinfo=timezone.utc))
         self.assertEqual(end, datetime(2026, 9, 20, tzinfo=timezone.utc))
 
-    def test_search_terms_use_second_precision_epochs(self):
-        start = datetime(2026, 9, 20, 6, 0, 12, tzinfo=timezone.utc)
-        end = datetime(2026, 9, 20, 12, 0, 4, tzinfo=timezone.utc)
+    def test_validate_environment_checks_required_vars(self):
+        base = {
+            "TWITTERAPIS_KEY": "k",
+            "GMAIL_USER": "u",
+            "GMAIL_APP_PASS": "p",
+            "RECIPIENT_EMAIL": "r",
+        }
+        with mock.patch.dict(os.environ, base, clear=True):
+            digest.validate_environment()
 
-        terms = digest.build_search_terms(
-            [f"user{i}" for i in range(9)], start, end
-        )
+        no_key = {k: v for k, v in base.items() if k != "TWITTERAPIS_KEY"}
+        with mock.patch.dict(os.environ, no_key, clear=True):
+            with self.assertRaisesRegex(ValueError, "TWITTERAPIS_KEY"):
+                digest.validate_environment(require_scraper=True)
+            digest.validate_environment(require_scraper=False)
 
-        self.assertEqual(len(terms), 2)
-        since = int(start.timestamp())
-        until = int(end.timestamp())
-        self.assertTrue(all(f"since_time:{since}" in term for term in terms))
-        self.assertTrue(all(f"until_time:{until}" in term for term in terms))
-        self.assertIn("from:user8", terms[1])
+        with mock.patch.dict(os.environ, {**base, "STATE_GITHUB_REPO": "o/r"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "STATE_GITHUB_TOKEN"):
+                digest.validate_environment()
+        with mock.patch.dict(
+            os.environ, {**base, "STATE_GITHUB_REPO": "o/r", "STATE_GITHUB_TOKEN": "tok"}, clear=True
+        ):
+            digest.validate_environment()
 
     def test_eastern_display_uses_est_and_edt(self):
         original = digest.DISPLAY_TZ
@@ -165,6 +193,20 @@ class DigestTests(unittest.TestCase):
                 "text": "🔥🔥 https://t.co/abc123",
                 "createdAt": "2026-09-19T12:00:00Z",
             },
+            {
+                "id": "rt-1",
+                "author": {"username": "sama"},
+                "text": "RT @other: hi",
+                "created_at": "Sat Sep 19 12:00:00 +0000 2026",
+                "is_retweet": True,
+            },
+            {
+                "id": "reply-1",
+                "author": {"username": "sama"},
+                "text": "@other agreed",
+                "created_at": "Sat Sep 19 12:00:00 +0000 2026",
+                "is_reply": True,
+            },
         ]
         seen_ids = set()
 
@@ -182,6 +224,65 @@ class DigestTests(unittest.TestCase):
         self.assertEqual(stats["bad_timestamp"], 1)
         self.assertEqual(stats["outside_window"], 1)
         self.assertEqual(stats["emoji_only"], 1)
+        self.assertEqual(stats["retweet"], 1)
+        self.assertEqual(stats["reply"], 1)
+
+    def test_parser_supports_twitterapis_tweet_fields(self):
+        start = datetime(2026, 2, 20, 12, tzinfo=timezone.utc)
+        end = datetime(2026, 2, 20, 18, tzinfo=timezone.utc)
+        items = [
+            {
+                "id": "1759123456789012345",
+                "text": "Reading &gt; scrolling https://t.co/short",
+                "created_at": "Fri Feb 20 14:02:11 +0000 2026",
+                "url": "https://x.com/naval/status/1759123456789012345",
+                "author": {"id": "745273", "username": "naval", "name": "Naval"},
+                "favorite_count": 500,
+                "view_count": 10000,
+                "is_retweet": False,
+                "is_reply": False,
+                "is_quote": True,
+                "quoted_tweet": {
+                    "id": "111",
+                    "text": "Original thought",
+                    "author": {"username": "paulg"},
+                },
+                "entities": {
+                    "urls": [{"url": "https://t.co/short", "expanded_url": "https://example.com/a"}]
+                },
+            },
+            {
+                "id": "1759123456789012346",
+                "text": "First page read with null view_count",
+                "created_at": "Fri Feb 20 15:00:00 +0000 2026",
+                "author": {"username": "naval"},
+                "favorite_count": 250,
+                "view_count": None,
+                "is_retweet": False,
+                "is_reply": False,
+                "is_quote": False,
+            },
+        ]
+
+        posts, stats = digest.parse_post_items(
+            items, set(), allowed_handles={"naval"}, window_start=start, window_end=end
+        )
+
+        self.assertEqual(len(posts), 2)
+        first, second = posts
+        self.assertEqual(first["text"], "Reading > scrolling https://t.co/short")
+        self.assertEqual(first["links"], ["https://example.com/a"])
+        self.assertEqual(first["likes"], 500.0)
+        self.assertEqual(first["like_rate"], 0.05)
+        self.assertTrue(first["has_views"])
+        self.assertTrue(first["short_quote"])
+        self.assertEqual(first["quoted"]["author"], "paulg")
+        self.assertFalse(second["has_views"])
+        self.assertEqual(second["likes"], 250.0)
+        self.assertEqual(second["like_rate"], 0.0)
+        self.assertEqual(stats["no_view_count"], 1)
+        # Missing view_count is normal on /user/tweets page 1 and does not fire drift warnings.
+        self.assertEqual(digest.drift_warnings(stats), [])
 
     def test_is_emoji_only(self):
         for text in ["🔥", "👀 🚀", "👍🏽", "❤️", "👨‍👩‍👧", "🇺🇸", "💯 https://t.co/x"]:
@@ -232,20 +333,30 @@ class DigestTests(unittest.TestCase):
 
     def test_drift_warnings_only_for_shape_drift_reasons(self):
         warnings = digest.drift_warnings(
-            {"emoji_only": 3, "unmonitored": 2, "bad_timestamp": 1, "outside_window": 4}
+            {
+                "retweet": 5,
+                "reply": 4,
+                "emoji_only": 3,
+                "unmonitored": 2,
+                "bad_timestamp": 1,
+                "outside_window": 4,
+                "no_view_count": 3,
+            }
         )
 
         self.assertEqual(len(warnings), 2)
         self.assertIn("2 scraped item(s)", warnings[0])
         self.assertIn("1 scraped item(s)", warnings[1])
-        self.assertEqual(digest.drift_warnings({"emoji_only": 5, "outside_window": 2}), [])
+        self.assertEqual(
+            digest.drift_warnings({"retweet": 2, "reply": 1, "emoji_only": 5, "outside_window": 2}),
+            [],
+        )
 
-    def test_max_items_budget_scales_with_handles_and_window(self):
-        self.assertEqual(digest.max_items_budget(3, 24.0), 75)  # floor
-        self.assertEqual(digest.max_items_budget(20, 24.0), 200)  # per-day rate
-        self.assertEqual(digest.max_items_budget(11, 6.0), 75)  # short window -> floor
-        self.assertEqual(digest.max_items_budget(11, 24.0 * 10), 330)  # 3-day cap
-        self.assertEqual(digest.max_items_budget(2, 24.0 * 10), 75)  # floor beats cap
+    def test_max_pages_per_handle_scales_with_window(self):
+        self.assertEqual(digest.max_pages_per_handle(8.0), 3)  # floor
+        self.assertEqual(digest.max_pages_per_handle(24.0), 3)  # 1 day
+        self.assertEqual(digest.max_pages_per_handle(48.0), 6)  # 2 days
+        self.assertEqual(digest.max_pages_per_handle(24.0 * 10), 9)  # 3-day cap
 
     def test_scan_window_continues_from_last_run_with_overlap(self):
         job_start = datetime(2026, 9, 20, 12, 0, 4, tzinfo=timezone.utc)
@@ -278,29 +389,114 @@ class DigestTests(unittest.TestCase):
         self.assertEqual(start, job_start - digest.WINDOW_OVERLAP)
         self.assertFalse(first_run)
 
-    def test_run_metadata_round_trip(self):
-        store = FakeKeyValueStore()
-        window_start = datetime(2026, 9, 20, 6, tzinfo=timezone.utc)
-        window_end = datetime(2026, 9, 20, 12, tzinfo=timezone.utc)
+    def test_local_state_store_round_trip_and_errors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            store = digest.LocalFileStateStore(path)
+            self.assertIsNone(store.load())
 
-        digest.save_run_metadata(store, window_start, window_end, window_end, window_end)
-        store.value = store.saved
+            window_start = datetime(2026, 9, 20, 6, tzinfo=timezone.utc)
+            window_end = datetime(2026, 9, 20, 12, tzinfo=timezone.utc)
+            state = {
+                "seen_post_ids": digest.prune_seen_ids(["2", "1", "2"]),
+                "run_metadata": digest.build_run_metadata(
+                    window_start, window_end, window_end, window_end
+                ),
+            }
+            store.save(state)
 
-        metadata = digest.load_run_metadata(store)
-        self.assertEqual(metadata["window_end"], window_end)
+            loaded = store.load()
+            self.assertEqual(digest.extract_seen_ids(loaded), ["2", "1"])
+            self.assertEqual(digest.extract_run_metadata(loaded)["window_end"], window_end)
+
+            # Malformed file recovers cleanly as empty dict.
+            path.write_text("{not valid json", encoding="utf-8")
+            self.assertEqual(store.load(), {})
+
+            # Directory path triggers OSError -> StateStoreError.
+            dir_store = digest.LocalFileStateStore(directory)
+            with self.assertRaises(digest.StateStoreError):
+                dir_store.load()
 
     def test_run_metadata_missing_or_malformed_is_first_run(self):
-        self.assertIsNone(digest.load_run_metadata(FakeKeyValueStore()))
-        self.assertIsNone(digest.load_run_metadata(FakeKeyValueStore(value=["not", "a", "dict"])))
-        self.assertIsNone(digest.load_run_metadata(FakeKeyValueStore(value={"window_end": "garbage"})))
+        self.assertIsNone(digest.extract_run_metadata(None))
+        self.assertIsNone(digest.extract_run_metadata({}))
+        self.assertIsNone(digest.extract_run_metadata({"run_metadata": ["not", "a", "dict"]}))
+        self.assertIsNone(digest.extract_run_metadata({"run_metadata": {"window_end": "garbage"}}))
 
-    def test_run_metadata_api_failure_raises(self):
-        class BrokenStore:
-            def get_record(self, _key):
-                raise ConnectionError("boom")
+    def test_seen_ids_keep_order_and_prune_oldest(self):
+        pruned = digest.prune_seen_ids(str(index) for index in range(1002))
 
-        with self.assertRaises(digest.StateStoreError):
-            digest.load_run_metadata(BrokenStore())
+        self.assertEqual(len(pruned), 1000)
+        self.assertEqual(pruned[0], "2")
+        self.assertEqual(pruned[-1], "1001")
+
+    def test_github_state_store_loads_and_updates_existing_file(self):
+        saved_state = {"seen_post_ids": ["10"], "run_metadata": {"window_end": "2026-09-20T06:00:00+00:00"}}
+        raw_b64 = base64.b64encode(json.dumps(saved_state).encode("utf-8")).decode("ascii")
+        # GitHub's Contents API wraps base64 content with newlines every 60 chars.
+        encoded = "\n".join(raw_b64[i : i + 60] for i in range(0, len(raw_b64), 60)) + "\n"
+        replies = [
+            _json_response({"sha": "old-sha", "content": encoded}),
+            _json_response({"content": {"sha": "new-sha"}}),
+        ]
+        urlopen = mock.Mock(side_effect=replies)
+        store = digest.GitHubStateStore("owner/repo", "gh-token", branch="state", path="state.json")
+
+        with mock.patch("urllib.request.urlopen", urlopen):
+            loaded = store.load()
+            self.assertEqual(loaded, saved_state)
+            store.save({"seen_post_ids": ["10", "11"]})
+
+        self.assertEqual(urlopen.call_count, 2)
+        get_req = urlopen.call_args_list[0].args[0]
+        self.assertEqual(get_req.get_method(), "GET")
+        self.assertIn("/repos/owner/repo/contents/state.json?ref=state", get_req.full_url)
+        self.assertEqual(get_req.get_header("Authorization"), "Bearer gh-token")
+
+        put_req = urlopen.call_args_list[1].args[0]
+        self.assertEqual(put_req.get_method(), "PUT")
+        body = json.loads(put_req.data)
+        self.assertEqual(body["sha"], "old-sha")
+        self.assertEqual(body["branch"], "state")
+        self.assertEqual(json.loads(base64.b64decode(body["content"])), {"seen_post_ids": ["10", "11"]})
+
+    def test_github_state_store_bootstraps_orphan_branch_on_first_save(self):
+        replies = [
+            _http_error(404, {"message": "Not Found"}),  # GET contents -> missing
+            _json_response({"id": 1}),                   # GET /repos/owner/repo -> accessible
+            _http_error(404, {"message": "Not Found"}),  # GET ref/heads/state -> missing branch
+            _json_response({"sha": "blob-sha"}, status=201),
+            _json_response({"sha": "tree-sha"}, status=201),
+            _json_response({"sha": "commit-sha"}, status=201),
+            _json_response({"ref": "refs/heads/state"}, status=201),
+        ]
+        urlopen = mock.Mock(side_effect=replies)
+        store = digest.GitHubStateStore("owner/repo", "gh-token", branch="state", path="state.json")
+
+        with mock.patch("urllib.request.urlopen", urlopen):
+            self.assertIsNone(store.load())
+            store.save({"seen_post_ids": ["1"]})
+
+        methods_and_urls = [(c.args[0].get_method(), c.args[0].full_url) for c in urlopen.call_args_list]
+        self.assertEqual(methods_and_urls[3][0], "POST")
+        self.assertTrue(methods_and_urls[3][1].endswith("/git/blobs"))
+        self.assertTrue(methods_and_urls[4][1].endswith("/git/trees"))
+        self.assertTrue(methods_and_urls[5][1].endswith("/git/commits"))
+        commit_body = json.loads(urlopen.call_args_list[5].args[0].data)
+        self.assertEqual(commit_body["parents"], [])
+        self.assertTrue(methods_and_urls[6][1].endswith("/git/refs"))
+
+    def test_github_state_store_inaccessible_repo_raises_instead_of_fresh_start(self):
+        replies = [
+            _http_error(404, {"message": "Not Found"}),  # GET contents
+            _http_error(404, {"message": "Not Found"}),  # GET /repos/owner/repo
+        ]
+        store = digest.GitHubStateStore("owner/bad-repo", "gh-token")
+
+        with mock.patch("urllib.request.urlopen", mock.Mock(side_effect=replies)):
+            with self.assertRaises(digest.StateStoreError):
+                store.load()
 
     def test_window_range_formats_same_day_interval(self):
         original = digest.DISPLAY_TZ
@@ -332,24 +528,6 @@ class DigestTests(unittest.TestCase):
             digest.DISPLAY_TZ = original
 
         self.assertEqual(result, "Sep 20, 6:00 PM - Sep 21, 12:00 AM EDT (6.0 h)")
-
-    def test_state_store_api_failure_raises_instead_of_wiping_state(self):
-        class BrokenStore:
-            def get_record(self, _key):
-                raise ConnectionError("boom")
-
-        with self.assertRaises(digest.StateStoreError):
-            digest.load_seen_ids(BrokenStore())
-
-    def test_seen_ids_keep_order_and_prune_oldest(self):
-        store = FakeKeyValueStore(["2", "1", "2"])
-        self.assertEqual(digest.load_seen_ids(store), ["2", "1"])
-
-        digest.save_seen_ids(store, (str(index) for index in range(1002)))
-
-        self.assertEqual(len(store.saved), 1000)
-        self.assertEqual(store.saved[0], "2")
-        self.assertEqual(store.saved[-1], "1001")
 
     def test_empty_handles_file_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -388,54 +566,153 @@ class DigestTests(unittest.TestCase):
         self.assertEqual([post["id"] for post in posts], ["2", "4", "5"])
         self.assertEqual(stats["excluded_keyword"], 2)
 
-    def test_scrape_uses_actor_default_build(self):
-        # The actor's own defaults pick its build and memory; retweets stay out.
-        calls = []
+    def test_fetch_handle_tweets_ignores_old_pinned_tweet_and_stops_at_window(self):
+        window_start = datetime(2026, 9, 20, 6, 0, tzinfo=timezone.utc)
+        page1 = {
+            "tweets": [
+                {"id": "pinned", "created_at": "2024-01-01T00:00:00Z"},
+                {"id": "n1", "created_at": "2026-09-20T11:00:00Z"},
+                {"id": "n2", "created_at": "2026-09-20T09:00:00Z"},
+            ],
+            "next_cursor": "cur-2",
+            "has_more": True,
+        }
+        page2 = {
+            "tweets": [
+                {"id": "n3", "created_at": "2026-09-20T07:00:00Z"},
+                {"id": "old", "created_at": "2026-09-20T05:00:00Z"},
+            ],
+            "next_cursor": "cur-3",
+            "has_more": True,
+        }
+        urlopen = mock.Mock(side_effect=[_json_response(page1), _json_response(page2)])
 
-        class FakeActor:
-            def call(self, run_input=None, run_timeout=None, wait_duration=None, **kwargs):
-                calls.append({"run_input": run_input, **kwargs})
-                return {"defaultDatasetId": "ds1"}
+        with mock.patch("urllib.request.urlopen", urlopen):
+            tweets, truncated, calls = digest.fetch_handle_tweets(
+                "naval", window_start, max_pages=5, api_key="secret-key"
+            )
 
-        class FakeClient:
-            def actor(self, _name):
-                return FakeActor()
+        self.assertEqual([t["id"] for t in tweets], ["pinned", "n1", "n2", "n3", "old"])
+        self.assertFalse(truncated)
+        self.assertEqual(calls, 2)
+        req1 = urlopen.call_args_list[0].args[0]
+        self.assertEqual(req1.get_header("Authorization"), "Bearer secret-key")
+        self.assertNotIn("secret-key", req1.full_url)
+        self.assertIn("username=naval", req1.full_url)
+        req2 = urlopen.call_args_list[1].args[0]
+        self.assertIn("cursor=cur-2", req2.full_url)
 
+    def test_fetch_handle_tweets_stops_on_cyclic_cursor_and_flags_page_cap(self):
+        window_start = datetime(2026, 9, 20, 6, 0, tzinfo=timezone.utc)
+        # Cyclic cursor stops cleanly without truncation.
+        cyclic = [
+            _json_response({"tweets": [{"id": "1", "created_at": "2026-09-20T11:00:00Z"}], "next_cursor": "same"}),
+            _json_response({"tweets": [{"id": "2", "created_at": "2026-09-20T10:00:00Z"}], "next_cursor": "same"}),
+        ]
+        with mock.patch("urllib.request.urlopen", mock.Mock(side_effect=cyclic)):
+            tweets, truncated, calls = digest.fetch_handle_tweets("u", window_start, max_pages=5, api_key="k")
+        self.assertEqual(calls, 2)
+        self.assertFalse(truncated)
+        self.assertEqual([t["id"] for t in tweets], ["1", "2"])
+
+        # Reaching max_pages while still inside window_start flags truncated=True.
+        capped = [
+            _json_response({"tweets": [{"id": "1", "created_at": "2026-09-20T11:00:00Z"}], "next_cursor": "c2", "has_more": True}),
+            _json_response({"tweets": [{"id": "2", "created_at": "2026-09-20T10:00:00Z"}], "next_cursor": "c3", "has_more": True}),
+        ]
+        with mock.patch("urllib.request.urlopen", mock.Mock(side_effect=capped)):
+            _, truncated, calls = digest.fetch_handle_tweets("u", window_start, max_pages=2, api_key="k")
+        self.assertEqual(calls, 2)
+        self.assertTrue(truncated)
+
+    def test_twitterapis_retries_503_and_fails_fast_on_401_402_and_nocredit_429(self):
+        # Retry 503 using Retry-After header and succeed.
+        replies = [
+            _http_error(503, {"error": "upstream_unavailable"}, headers={"Retry-After": "3"}),
+            _json_response({"tweets": [{"id": "ok"}]}),
+        ]
+        sleep = mock.Mock()
+        with mock.patch("urllib.request.urlopen", mock.Mock(side_effect=replies)), \
+                mock.patch("time.sleep", sleep):
+            data = digest._twitterapis_get(digest.TWITTERAPIS_USER_TWEETS_URL, {"username": "a"}, api_key="k")
+        self.assertEqual(data["tweets"][0]["id"], "ok")
+        sleep.assert_called_once_with(3.0)
+
+        # Fail fast on 401, 402, and 429 carrying top_up_url (no retries).
+        for err in [
+            _http_error(401, {"error": "unauthorized", "message": "Invalid key"}),
+            _http_error(402, {"error": "insufficient_credits", "message": "Out of credits"}),
+            _http_error(
+                429,
+                {
+                    "error": "rate_limited",
+                    "message": "No credits",
+                    "top_up_url": "https://www.twitterapis.com/dashboard/buy-credits",
+                },
+            ),
+        ]:
+            urlopen = mock.Mock(side_effect=err)
+            with mock.patch("urllib.request.urlopen", urlopen), mock.patch("time.sleep") as no_sleep:
+                with self.assertRaises(digest.TwitterAPIsError) as ctx:
+                    digest._twitterapis_get(digest.TWITTERAPIS_USER_TWEETS_URL, {"username": "a"}, api_key="k")
+            self.assertTrue(ctx.exception.fatal)
+            self.assertEqual(urlopen.call_count, 1)
+            no_sleep.assert_not_called()
+
+    def test_fetch_twitterapis_posts_handles_permanent_vs_transient_per_handle_errors(self):
         start = datetime(2026, 9, 20, 6, tzinfo=timezone.utc)
         end = datetime(2026, 9, 20, 12, tzinfo=timezone.utc)
 
-        dataset_id, unread = digest.trigger_apify_scrape(
-            FakeClient(), ["user1"], start, end, 30
-        )
+        def fake_fetch(handle, _start, _max_pages, api_key=None):
+            if handle == "good":
+                return [{"id": "1"}], False, 1
+            if handle == "gone":
+                raise digest.TwitterAPIsError("HTTP 404: not_found", status_code=404, fatal=False)
+            if handle == "flaky":
+                raise digest.TwitterAPIsError("HTTP 503: busy", status_code=503, fatal=False)
+            raise AssertionError(handle)
 
-        self.assertEqual(dataset_id, "ds1")
-        self.assertIsNone(unread)
-        self.assertNotIn("build", calls[0])
-        self.assertNotIn("memory_mbytes", calls[0])
-        self.assertEqual(calls[0]["run_input"]["tweetTypes"], {"excludeRetweets": True})
+        # Permanent 404 warns without making the run partial.
+        with mock.patch.object(digest, "fetch_handle_tweets", side_effect=fake_fetch):
+            raw, warns, partial = digest.fetch_twitterapis_posts(["good", "gone"], start, end, 3)
+        self.assertEqual(raw, [{"id": "1"}])
+        self.assertTrue(any("@gone" in w for w in warns))
+        self.assertIsNone(partial)
 
-    def test_partial_actor_run_reports_unread_accounts(self):
-        # Shapes from real xquik runs: busy targets give "partial"; a protected
-        # account alone still gives "complete".
-        reports = {"busy": {"outcome": "partial"}, "ok": {"outcome": "complete"}}
+        # Transient 503 sets partial_message so the scan window holds.
+        with mock.patch.object(digest, "fetch_handle_tweets", side_effect=fake_fetch):
+            raw, warns, partial = digest.fetch_twitterapis_posts(["good", "flaky"], start, end, 3)
+        self.assertEqual(raw, [{"id": "1"}])
+        self.assertIn("@flaky", partial)
 
-        class FakeClient:
-            def key_value_store(self, store_id):
-                return FakeKeyValueStore(reports.get(store_id))
+        # If every handle fails, raise TwitterAPIsError.
+        with mock.patch.object(digest, "fetch_handle_tweets", side_effect=fake_fetch):
+            with self.assertRaises(digest.TwitterAPIsError):
+                digest.fetch_twitterapis_posts(["gone", "flaky"], start, end, 3)
 
-        busy_run = mock.Mock(
-            default_key_value_store_id="busy",
-            status_message="Xquik was busy, so 1 target failed.",
-        )  # apify-client 3.x model
-        ok_run = {"defaultKeyValueStoreId": "ok", "statusMessage": "Finished."}
-        old_build_run = {"defaultKeyValueStoreId": "none", "statusMessage": "Finished."}
+    def test_fetch_twitterapis_usage_and_email_footer_parity(self):
+        ok_reply = _json_response({"credits_remaining": 4.5, "credits_used": 0.5})
+        with mock.patch("urllib.request.urlopen", mock.Mock(return_value=ok_reply)):
+            usage, warnings = digest.fetch_twitterapis_usage(api_key="k")
+        self.assertEqual(warnings, [])
+        self.assertEqual(usage["remaining_usd"], 4.5)
+        self.assertEqual(usage["used_usd"], 0.5)
+        self.assertEqual(usage["bar_color"], "#1d9bf0")
 
-        self.assertEqual(
-            digest.unread_accounts_message(FakeClient(), busy_run),
-            "Xquik was busy, so 1 target failed.",
-        )
-        self.assertIsNone(digest.unread_accounts_message(FakeClient(), ok_run))
-        self.assertIsNone(digest.unread_accounts_message(FakeClient(), old_build_run))
+        html = digest.render_html_template([], "2026-09-20", [], usage=usage)
+        plain = digest.build_plain_digest([], "2026-09-20", [], usage=usage)
+        self.assertIn("TwitterAPIs credits:", html)
+        self.assertIn("$4.50 remaining", html)
+        self.assertIn("($0.50 used)", html)
+        self.assertIn("TwitterAPIs credits: $4.50 remaining ($0.50 used)", plain)
+
+        # Low balance (< $0.25) turns red and emits warning.
+        low_reply = _json_response({"credits_remaining": 0.18, "credits_used": 0.32})
+        with mock.patch("urllib.request.urlopen", mock.Mock(return_value=low_reply)):
+            low_usage, low_warnings = digest.fetch_twitterapis_usage(api_key="k")
+        self.assertEqual(low_usage["bar_color"], "#f4212e")
+        self.assertEqual(len(low_warnings), 1)
+        self.assertIn("$0.18 remaining", low_warnings[0])
 
     def test_subject_flags_empty_scrape_below_scraper_error(self):
         self.assertEqual(
@@ -448,71 +725,167 @@ class DigestTests(unittest.TestCase):
         )
 
     def _run_sliding_main(
-        self, raw_items, seen_ids, handles=(["user1"], {}), scrape=("ds1", None)
+        self, raw_items, seen_ids, handles=(["user1"], {}), fetch_warnings=None, partial=None
     ):
         last_end = datetime(2026, 9, 20, 6, tzinfo=timezone.utc)
+        initial_state = {
+            "seen_post_ids": list(seen_ids),
+            "run_metadata": {"window_end": last_end.isoformat()},
+        }
+        store = FakeStateStore(initial_state)
         env = {
-            "APIFY_TOKEN": "t",
+            "TWITTERAPIS_KEY": "k",
             "GMAIL_USER": "u",
             "GMAIL_APP_PASS": "p",
             "RECIPIENT_EMAIL": "r",
         }
         send_email = mock.Mock(return_value=True)
-        with mock.patch.dict(os.environ, env), \
+        with mock.patch.dict(os.environ, env, clear=True), \
                 mock.patch.object(sys, "argv", ["digest.py"]), \
                 mock.patch.multiple(
                     digest,
-                    ApifyClient=mock.DEFAULT,
-                    get_state_store_client=mock.DEFAULT,
-                    load_seen_ids=mock.Mock(return_value=seen_ids),
-                    load_run_metadata=mock.Mock(return_value={"window_end": last_end}),
+                    create_state_store=mock.Mock(return_value=store),
                     load_handles=mock.Mock(return_value=handles),
-                    trigger_apify_scrape=mock.Mock(return_value=scrape),
-                    fetch_dataset_items=mock.Mock(return_value=raw_items),
-                    fetch_apify_usage=mock.Mock(return_value=(None, None)),
+                    fetch_twitterapis_posts=mock.Mock(
+                        return_value=(raw_items, fetch_warnings or [], partial)
+                    ),
+                    fetch_twitterapis_usage=mock.Mock(return_value=(None, [])),
                     send_email=send_email,
-                    save_seen_ids=mock.DEFAULT,
-                    save_run_metadata=mock.DEFAULT,
-                ) as mocks:
+                ):
             digest.main()
-        return send_email, mocks["save_run_metadata"]
+        return send_email, store
 
     def test_empty_scrape_is_flagged_and_does_not_advance_window(self):
-        send_email, save_run_metadata = self._run_sliding_main([], [])
+        send_email, store = self._run_sliding_main([], [])
 
         kwargs = send_email.call_args.kwargs
         self.assertTrue(kwargs["scrape_empty"])
         self.assertTrue(any("returned no items" in w for w in kwargs["warnings"]))
-        save_run_metadata.assert_not_called()
+        self.assertIsNone(store.saved)
 
     def test_quiet_scrape_with_items_still_advances_window(self):
-        # Items came back but were all seen before: zero new posts, healthy actor.
-        send_email, save_run_metadata = self._run_sliding_main([{"id": "1"}], ["1"])
+        # Items came back but were all seen before: zero new posts, healthy API.
+        send_email, store = self._run_sliding_main([{"id": "1"}], ["1"])
 
         self.assertFalse(send_email.call_args.kwargs["scrape_empty"])
-        save_run_metadata.assert_called_once()
+        self.assertIsNotNone(store.saved)
+        self.assertNotEqual(
+            store.saved["run_metadata"]["window_end"], "2026-09-20T06:00:00+00:00"
+        )
 
     def test_partial_scrape_sends_posts_but_does_not_advance_window(self):
-        # Dec 18 2026: 1 post came back while most accounts got HTTP 503; the
-        # advanced window then skipped 16 hours of posts.
         item = {
             "id": "1",
-            "author": {"userName": "user1"},
+            "author": {"username": "user1"},
             "text": "Hello",
-            "createdAt": "2026-09-20T12:00:00Z",
+            "created_at": "2026-09-20T12:00:00Z",
         }
-        send_email, save_run_metadata = self._run_sliding_main(
-            [item], [], scrape=("ds1", "Xquik was busy, so 1 target failed.")
+        send_email, store = self._run_sliding_main(
+            [item], [], partial="@user2 (HTTP 503: busy)"
         )
 
         self.assertEqual([post["id"] for post in send_email.call_args.args[0]], ["1"])
         self.assertTrue(
             any(
-                "Xquik was busy" in w and "not moved forward" in w
+                "@user2" in w and "not moved forward" in w
                 for w in send_email.call_args.kwargs["warnings"]
             )
         )
-        save_run_metadata.assert_not_called()
+        # Seen IDs are persisted, while run_metadata stays at the previous window_end.
+        self.assertEqual(store.saved["seen_post_ids"], ["1"])
+        self.assertEqual(
+            store.saved["run_metadata"]["window_end"], "2026-09-20T06:00:00+00:00"
+        )
+
+    def test_input_file_replay_skips_api_and_does_not_advance_window(self):
+        with tempfile.TemporaryDirectory() as directory:
+            raw_path = Path(directory) / "raw.json"
+            raw_path.write_text(
+                json.dumps([{"id": "42", "author": {"username": "user1"}, "text": "Saved post"}]),
+                encoding="utf-8",
+            )
+            store = FakeStateStore(
+                {"seen_post_ids": [], "run_metadata": {"window_end": "2026-09-20T06:00:00+00:00"}}
+            )
+            env = {"GMAIL_USER": "u", "GMAIL_APP_PASS": "p", "RECIPIENT_EMAIL": "r"}
+            send_email = mock.Mock(return_value=True)
+            fetch_mock = mock.Mock()
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(sys, "argv", ["digest.py", "--input-file", str(raw_path)]), \
+                    mock.patch.multiple(
+                        digest,
+                        TWITTERAPIS_KEY=None,
+                        create_state_store=mock.Mock(return_value=store),
+                        load_handles=mock.Mock(return_value=(["user1"], {})),
+                        fetch_twitterapis_posts=fetch_mock,
+                        send_email=send_email,
+                    ):
+                digest.main()
+
+        fetch_mock.assert_not_called()
+        self.assertEqual([p["id"] for p in send_email.call_args.args[0]], ["42"])
+        self.assertEqual(store.saved["seen_post_ids"], ["42"])
+        self.assertEqual(
+            store.saved["run_metadata"]["window_end"], "2026-09-20T06:00:00+00:00"
+        )
+
+    def test_state_store_read_failure_sends_error_email_before_scraping(self):
+        class BrokenLoadStore:
+            def load(self):
+                raise digest.StateStoreError("GitHub 500")
+
+        env = {
+            "TWITTERAPIS_KEY": "k",
+            "GMAIL_USER": "u",
+            "GMAIL_APP_PASS": "p",
+            "RECIPIENT_EMAIL": "r",
+        }
+        send_email = mock.Mock(return_value=True)
+        fetch_mock = mock.Mock()
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(sys, "argv", ["digest.py"]), \
+                mock.patch.multiple(
+                    digest,
+                    create_state_store=mock.Mock(return_value=BrokenLoadStore()),
+                    fetch_twitterapis_posts=fetch_mock,
+                    fetch_twitterapis_usage=mock.Mock(return_value=(None, [])),
+                    send_email=send_email,
+                ):
+            with self.assertRaises(SystemExit) as ctx:
+                digest.main()
+
+        self.assertEqual(ctx.exception.code, 1)
+        fetch_mock.assert_not_called()
+        self.assertIn("State store unavailable", send_email.call_args.kwargs["scrape_error"])
+
+    def test_state_save_failure_after_send_exits_nonzero(self):
+        class BrokenSaveStore:
+            def load(self):
+                return {"seen_post_ids": [], "run_metadata": {"window_end": "2026-09-20T06:00:00+00:00"}}
+
+            def save(self, _state):
+                raise digest.StateStoreError("disk full")
+
+        env = {
+            "TWITTERAPIS_KEY": "k",
+            "GMAIL_USER": "u",
+            "GMAIL_APP_PASS": "p",
+            "RECIPIENT_EMAIL": "r",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(sys, "argv", ["digest.py"]), \
+                mock.patch.multiple(
+                    digest,
+                    create_state_store=mock.Mock(return_value=BrokenSaveStore()),
+                    load_handles=mock.Mock(return_value=(["user1"], {})),
+                    fetch_twitterapis_posts=mock.Mock(return_value=([{"id": "1"}], [], None)),
+                    fetch_twitterapis_usage=mock.Mock(return_value=(None, [])),
+                    send_email=mock.Mock(return_value=True),
+                ):
+            with self.assertRaises(SystemExit) as ctx:
+                digest.main()
+
+        self.assertEqual(ctx.exception.code, 1)
 
     def test_keyword_hidden_count_shows_in_scan_window_line(self):
         item = {"id": "1", "author": {"userName": "user1"}, "text": "Church today"}
@@ -572,6 +945,19 @@ class DigestTests(unittest.TestCase):
 
         self.assertEqual([p["id"] for p in top], ["2", "3", "4", "solo"])
         self.assertEqual([p["id"] for p in rest], ["0", "1", "quote"])
+
+    def test_pick_top_posts_falls_back_to_likes_when_views_missing(self):
+        posts = [
+            self._post("a", has_views=False, likes=10, like_rate=0.0),
+            self._post("b", has_views=False, likes=90, like_rate=0.0),
+            self._post("c", has_views=False, likes=50, like_rate=0.0),
+            self._post("d", has_views=False, likes=70, like_rate=0.0),
+        ]
+
+        top, rest = digest.pick_top_posts(posts)
+
+        self.assertEqual({p["id"] for p in top}, {"b", "c", "d"})
+        self.assertEqual([p["id"] for p in rest], ["a"])
 
     def test_pick_top_posts_ranks_by_relevance_first(self):
         posts = [

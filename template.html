@@ -275,9 +275,9 @@
     {% if usage %}
     <div class="usage">
       <div class="usage-line">
-        <strong>Apify usage this month:</strong>
-        ${{ '%.2f'|format(usage.used_usd) }} of ${{ '%.2f'|format(usage.limit_usd) }}
-        &nbsp;({{ '%.1f'|format(usage.percent) }}%)
+        <strong>TwitterAPIs credits:</strong>
+        ${{ '%.2f'|format(usage.remaining_usd) }} remaining
+        &nbsp;(${{ '%.2f'|format(usage.used_usd) }} used)
       </div>
       <div class="usage-bar">
         <div class="usage-fill" style="width:{{ '%.1f'|format(usage.bar_pct) }}%;background-color:{{ usage.bar_color }};"></div>
