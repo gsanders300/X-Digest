@@ -1,19 +1,15 @@
 name: Send Daily X Digest
 
 on:
-  # Triggered asynchronously by Apify webhook when actor finishes
-  repository_dispatch:
-    types: [apify-digest-ready]
-
-  # Allows manual triggers from the GitHub UI
+  # Allows manual triggers from the GitHub UI or an external scheduler
   workflow_dispatch:
     inputs:
-      dataset_id:
-        description: 'Optional Apify Dataset ID to process'
+      window_date:
+        description: 'Optional UTC day (YYYY-MM-DD) to scan instead of the sliding window'
         required: false
         default: ''
 
-# Overlapping runs race the shared Apify state store; queue instead.
+# Overlapping runs race the shared state branch; queue instead.
 concurrency:
   group: x-digest
   cancel-in-progress: false
@@ -22,6 +18,9 @@ jobs:
   digest:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # Needed so digest.py can read/write state.json on the `state` branch.
+    permissions:
+      contents: write
 
     steps:
       - name: Check out repository
@@ -34,18 +33,19 @@ jobs:
 
       - name: Run digest script
         env:
-          APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
+          TWITTERAPIS_KEY: ${{ secrets.TWITTERAPIS_KEY }}
           GMAIL_USER: ${{ secrets.GMAIL_USER }}
           GMAIL_APP_PASS: ${{ secrets.GMAIL_APP_PASS }}
           RECIPIENT_EMAIL: ${{ secrets.RECIPIENT_EMAIL }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          STATE_GITHUB_REPO: ${{ github.repository }}
+          STATE_GITHUB_TOKEN: ${{ github.token }}
           # Passed via env (not inline interpolation) to avoid shell injection.
-          DATASET_ID: ${{ github.event.client_payload.dataset_id || inputs.dataset_id }}
+          WINDOW_DATE: ${{ inputs.window_date }}
         run: |
-          if [ -n "$DATASET_ID" ]; then
-            echo "Running with provided dataset ID: $DATASET_ID"
-            uv run digest.py --dataset-id "$DATASET_ID"
+          if [ -n "$WINDOW_DATE" ]; then
+            echo "Pinning the scan window to UTC day: $WINDOW_DATE"
+            uv run digest.py --window-date "$WINDOW_DATE"
           else
-            echo "No dataset ID passed. Executing full scrape..."
             uv run digest.py
           fi

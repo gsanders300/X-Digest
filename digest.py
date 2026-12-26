@@ -1,7 +1,7 @@
 import argparse
+import base64
 import functools
 import html
-import inspect
 import json
 import math
 import os
@@ -11,16 +11,17 @@ import smtplib
 import sys
 import time
 import unicodedata
+import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-from apify_client import ApifyClient
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 # Environment Configuration
-APIFY_TOKEN = os.environ.get("APIFY_TOKEN")
+TWITTERAPIS_KEY = os.environ.get("TWITTERAPIS_KEY")
 GMAIL_USER = os.environ.get("GMAIL_USER")
 GMAIL_APP_PASS = os.environ.get("GMAIL_APP_PASS")
 RECIPIENT_EMAIL = os.environ.get("RECIPIENT_EMAIL")
@@ -33,13 +34,18 @@ DISPLAY_TZ = os.environ.get("DISPLAY_TZ", "America/New_York")
 # config, read from the working directory like handles.txt.
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 INTERESTS_FILE = os.environ.get("INTERESTS_FILE", "interests.txt")
+# State storage: local JSON file by default; when STATE_GITHUB_REPO is set
+# (for GitHub Actions), state is read and written on STATE_GITHUB_BRANCH via
+# the GitHub REST API instead.
+STATE_FILE = os.environ.get("STATE_FILE", "state.json")
+STATE_GITHUB_REPO = os.environ.get("STATE_GITHUB_REPO")
+STATE_GITHUB_BRANCH = os.environ.get("STATE_GITHUB_BRANCH", "state")
+STATE_GITHUB_TOKEN = os.environ.get("STATE_GITHUB_TOKEN")
 
-KVS_STORE_NAME = "x-digest-state"
-KVS_RECORD_KEY = "seen_post_ids"
-KVS_METADATA_KEY = "run_metadata"
+MAX_SEEN_IDS = 1000
 
 # Sliding scan window: each run scans from the previous run's window end
-# (minus a small overlap for X search indexing lag) up to its own start time.
+# (minus a small overlap for timeline/index lag) up to its own start time.
 WINDOW_OVERLAP = timedelta(minutes=10)
 FIRST_RUN_LOOKBACK = timedelta(hours=24)
 
@@ -47,17 +53,27 @@ SMTP_TIMEOUT_SECONDS = 30
 SMTP_MAX_ATTEMPTS = 3
 SMTP_RETRY_BASE_DELAY = 2.0
 
-# Result budget for the pay-per-result actor: worst-case cost ceiling per run.
-# MAX_ITEMS_PER_HANDLE is a per-24-hours rate; the budget scales with the
-# scanned window but is capped at MAX_ITEMS_WINDOW_CAP_DAYS' worth so a long
-# outage gap cannot explode the ceiling.
-MAX_ITEMS_PER_HANDLE = 10
-MAX_ITEMS_FLOOR = 75
-MAX_ITEMS_WINDOW_CAP_DAYS = 3
+# TwitterAPIs.com REST client settings (https://api.twitterapis.com).
+TWITTERAPIS_BASE_URL = "https://api.twitterapis.com"
+TWITTERAPIS_USER_TWEETS_URL = f"{TWITTERAPIS_BASE_URL}/twitter/user/tweets"
+TWITTERAPIS_ACCOUNT_URL = f"{TWITTERAPIS_BASE_URL}/account/me"
+TWITTERAPIS_TOP_UP_URL = "https://www.twitterapis.com/dashboard/buy-credits"
+TWITTERAPIS_TIMEOUT_SECONDS = 30
+TWITTERAPIS_MAX_RETRIES = 3
+TWITTERAPIS_RETRY_BASE_DELAY = 2.0
+TWITTERAPIS_MAX_RETRY_WAIT = 60.0
+LOW_BALANCE_WARNING_USD = 0.25
 
-# Kill a hung actor run platform-side, and never let the client wait forever.
-ACTOR_TIMEOUT_SECONDS = 600
-ACTOR_WAIT_SECONDS = 660
+# Per-handle pagination ceiling: each /twitter/user/tweets page returns ~20
+# items ($0.0008/call). Normal handles stop on page 1 once a tweet is older
+# than window_start; this ceiling bounds cost for bursty accounts or long gaps.
+MAX_PAGES_PER_HANDLE_PER_DAY = 3
+MAX_PAGES_PER_HANDLE_FLOOR = 3
+MAX_PAGES_WINDOW_CAP_DAYS = 3
+
+GITHUB_API_URL = "https://api.github.com"
+GITHUB_API_TIMEOUT_SECONDS = 30
+GITHUB_API_MAX_RETRIES = 2
 
 # Curation: each author's best posts appear in full; every other post is
 # listed one line each under "More posts", so nothing is dropped.
@@ -77,7 +93,16 @@ _MIN_DT = datetime.min.replace(tzinfo=timezone.utc)
 
 
 class StateStoreError(RuntimeError):
-    """Raised when the Apify key-value state store cannot be read."""
+    """Raised when the digest state store cannot be read."""
+
+
+class TwitterAPIsError(RuntimeError):
+    """Raised when a TwitterAPIs.com request fails."""
+
+    def __init__(self, message: str, status_code: int | None = None, fatal: bool = False):
+        super().__init__(message)
+        self.status_code = status_code
+        self.fatal = fatal
 
 
 @functools.lru_cache(maxsize=8)
@@ -180,8 +205,12 @@ def previous_utc_day(now: datetime | None = None) -> tuple[datetime, datetime]:
     return today - timedelta(days=1), today
 
 
-def validate_environment():
-    required = ["APIFY_TOKEN", "GMAIL_USER", "GMAIL_APP_PASS", "RECIPIENT_EMAIL"]
+def validate_environment(require_scraper: bool = True):
+    required = ["GMAIL_USER", "GMAIL_APP_PASS", "RECIPIENT_EMAIL"]
+    if require_scraper:
+        required.insert(0, "TWITTERAPIS_KEY")
+    if os.environ.get("STATE_GITHUB_REPO"):
+        required.append("STATE_GITHUB_TOKEN")
     missing = [k for k in required if not os.environ.get(k)]
     if missing:
         raise ValueError(f"Missing required environment variables: {', '.join(missing)}")
@@ -215,63 +244,31 @@ def load_handles(filepath):
     return handles, excluded
 
 
-def chunk_handles(handles, chunk_size=8):
-    for i in range(0, len(handles), chunk_size):
-        yield handles[i : i + chunk_size]
+def prune_seen_ids(seen_ids) -> list[str]:
+    """Deduplicate while preserving insertion order, keeping the newest MAX_SEEN_IDS."""
+    return list(dict.fromkeys(str(post_id) for post_id in seen_ids))[-MAX_SEEN_IDS:]
 
 
-def get_state_store_client(client: ApifyClient):
-    """Retrieve or create the named Key-Value store and return its KeyValueStoreClient."""
-    store_info = client.key_value_stores().get_or_create(name=KVS_STORE_NAME)
-    store_id = store_info.id if hasattr(store_info, "id") else store_info["id"]
-    return client.key_value_store(store_id)
-
-
-def load_seen_ids(kvs_client) -> list[str]:
-    """Return remembered post IDs.
-
-    A missing or malformed record means a fresh start; an API failure raises
-    StateStoreError instead, so a transient outage never silently wipes the
-    de-duplication state (and is never overwritten with a partial ID list).
-    """
-    try:
-        record = kvs_client.get_record(KVS_RECORD_KEY)
-    except Exception as e:
-        raise StateStoreError(
-            f"Could not read record '{KVS_RECORD_KEY}' from store '{KVS_STORE_NAME}': {e}"
-        ) from e
-
-    if record is None:
-        print("Notice: No existing state record. Starting fresh.")
+def extract_seen_ids(state: dict | None) -> list[str]:
+    """Return remembered post IDs from a loaded state dict."""
+    if not state:
         return []
-    value = _field(record, "value", "value")
+    value = state.get("seen_post_ids")
+    if value is None:
+        return []
     if isinstance(value, list):
         return list(dict.fromkeys(str(post_id) for post_id in value))
-    print("Notice: State record is malformed. Starting fresh.")
+    print("Notice: State seen_post_ids is malformed. Starting fresh.")
     return []
 
 
-def save_seen_ids(kvs_client, seen_ids):
-    pruned_list = list(dict.fromkeys(seen_ids))[-1000:]
-    kvs_client.set_record(KVS_RECORD_KEY, pruned_list)
-
-
-def load_run_metadata(kvs_client) -> dict | None:
-    """Return the previous run's scan metadata, or None on a fresh start.
-
-    Same contract as load_seen_ids: a missing or malformed record is a fresh
-    start (first run); an API failure raises StateStoreError.
-    """
-    try:
-        record = kvs_client.get_record(KVS_METADATA_KEY)
-    except Exception as e:
-        raise StateStoreError(
-            f"Could not read record '{KVS_METADATA_KEY}' from store '{KVS_STORE_NAME}': {e}"
-        ) from e
-
-    if record is None:
+def extract_run_metadata(state: dict | None) -> dict | None:
+    """Return the previous run's scan metadata, or None on a fresh start."""
+    if not state:
         return None
-    value = _field(record, "value", "value")
+    value = state.get("run_metadata")
+    if value is None:
+        return None
     if not isinstance(value, dict):
         print("Notice: Run metadata record is malformed. Treating as a first run.")
         return None
@@ -282,22 +279,231 @@ def load_run_metadata(kvs_client) -> dict | None:
     return {"window_end": window_end.astimezone(timezone.utc)}
 
 
-def save_run_metadata(
-    kvs_client,
+def build_run_metadata(
     window_start: datetime,
     window_end: datetime,
     job_started_at: datetime,
     job_completed_at: datetime,
-):
-    kvs_client.set_record(
-        KVS_METADATA_KEY,
-        {
-            "window_start": window_start.astimezone(timezone.utc).isoformat(),
-            "window_end": window_end.astimezone(timezone.utc).isoformat(),
-            "job_started_at": job_started_at.astimezone(timezone.utc).isoformat(),
-            "job_completed_at": job_completed_at.astimezone(timezone.utc).isoformat(),
-        },
-    )
+) -> dict:
+    return {
+        "window_start": window_start.astimezone(timezone.utc).isoformat(),
+        "window_end": window_end.astimezone(timezone.utc).isoformat(),
+        "job_started_at": job_started_at.astimezone(timezone.utc).isoformat(),
+        "job_completed_at": job_completed_at.astimezone(timezone.utc).isoformat(),
+    }
+
+
+class LocalFileStateStore:
+    """Persist digest state in a local JSON file."""
+
+    def __init__(self, filepath: str | Path):
+        self.path = Path(filepath)
+
+    def load(self) -> dict | None:
+        try:
+            raw = self.path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            print(f"Notice: No existing state file ({self.path}). Starting fresh.")
+            return None
+        except OSError as e:
+            raise StateStoreError(f"Could not read state file '{self.path}': {e}") from e
+
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            print(f"Notice: State file '{self.path}' is malformed. Starting fresh.")
+            return {}
+        if not isinstance(data, dict):
+            print(f"Notice: State file '{self.path}' is malformed. Starting fresh.")
+            return {}
+        return data
+
+    def save(self, state: dict):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = self.path.with_name(f".{self.path.name}.tmp")
+        tmp_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_path, self.path)
+
+
+class GitHubStateStore:
+    """Persist digest state as a JSON file on a dedicated branch via GitHub REST API.
+
+    A missing file or branch means a fresh start (after confirming the repository
+    is reachable); an auth, permission, or API failure raises StateStoreError so a
+    transient outage never silently wipes state or burns API credits.
+    """
+
+    def __init__(self, repo: str, token: str, branch: str = "state", path: str = "state.json"):
+        self.repo = repo.strip("/")
+        self.token = token
+        self.branch = branch
+        self.path = path.lstrip("/")
+        self._sha: str | None = None
+        self._branch_exists: bool = False
+
+    def _request(
+        self,
+        method: str,
+        endpoint: str,
+        body: dict | None = None,
+        allow_not_found: bool = False,
+    ) -> tuple[int, dict]:
+        url = f"{GITHUB_API_URL}{endpoint}"
+        headers = {
+            "Authorization": f"Bearer {self.token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "x-digest",
+        }
+        payload = None
+        if body is not None:
+            payload = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+
+        for attempt in range(GITHUB_API_MAX_RETRIES + 1):
+            request = urllib.request.Request(url, data=payload, headers=headers, method=method)
+            try:
+                with urllib.request.urlopen(request, timeout=GITHUB_API_TIMEOUT_SECONDS) as resp:
+                    raw = resp.read().decode("utf-8")
+                    data = json.loads(raw) if raw else {}
+                    return resp.status, data if isinstance(data, dict) else {}
+            except urllib.error.HTTPError as e:
+                err_body = _read_http_error_json(e)
+                detail = err_body.get("message") or e.reason or f"HTTP {e.code}"
+                if e.code == 404 and allow_not_found:
+                    return 404, err_body
+                if 500 <= e.code < 600 and attempt < GITHUB_API_MAX_RETRIES:
+                    time.sleep(float(2**attempt))
+                    continue
+                raise StateStoreError(
+                    f"GitHub state store {method} {endpoint} failed (HTTP {e.code}): {detail}"
+                ) from e
+            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                if attempt < GITHUB_API_MAX_RETRIES:
+                    time.sleep(float(2**attempt))
+                    continue
+                raise StateStoreError(
+                    f"GitHub state store {method} {endpoint} failed: {e}"
+                ) from e
+            except ValueError as e:
+                raise StateStoreError(
+                    f"GitHub state store returned invalid JSON for {endpoint}: {e}"
+                ) from e
+
+        raise StateStoreError(f"GitHub state store {method} {endpoint} failed after retries")
+
+    def load(self) -> dict | None:
+        quoted_path = urllib.parse.quote(self.path, safe="/")
+        quoted_branch = urllib.parse.quote(self.branch, safe="")
+        status, data = self._request(
+            "GET",
+            f"/repos/{self.repo}/contents/{quoted_path}?ref={quoted_branch}",
+            allow_not_found=True,
+        )
+        if status == 404:
+            # Verify the repo itself is accessible before treating 404 as a fresh start:
+            # GitHub also returns 404 for private repos when the token lacks access.
+            self._request("GET", f"/repos/{self.repo}")
+            ref_status, _ = self._request(
+                "GET",
+                f"/repos/{self.repo}/git/ref/heads/{quoted_branch}",
+                allow_not_found=True,
+            )
+            self._branch_exists = ref_status == 200
+            self._sha = None
+            print(
+                f"Notice: No existing state file '{self.path}' on {self.repo}@{self.branch}. "
+                "Starting fresh."
+            )
+            return None
+
+        self._branch_exists = True
+        self._sha = data.get("sha")
+        try:
+            decoded = base64.b64decode(data.get("content", "")).decode("utf-8")
+            parsed = json.loads(decoded)
+        except Exception:
+            print(
+                f"Notice: State file '{self.path}' on {self.repo}@{self.branch} is malformed. "
+                "Starting fresh."
+            )
+            return {}
+        if not isinstance(parsed, dict):
+            print(
+                f"Notice: State file '{self.path}' on {self.repo}@{self.branch} is malformed. "
+                "Starting fresh."
+            )
+            return {}
+        return parsed
+
+    def save(self, state: dict):
+        raw = (json.dumps(state, indent=2) + "\n").encode("utf-8")
+        encoded = base64.b64encode(raw).decode("ascii")
+        if self._branch_exists:
+            quoted_path = urllib.parse.quote(self.path, safe="/")
+            body = {
+                "message": "Update digest state",
+                "content": encoded,
+                "branch": self.branch,
+            }
+            if self._sha:
+                body["sha"] = self._sha
+            _, resp = self._request("PUT", f"/repos/{self.repo}/contents/{quoted_path}", body=body)
+            content_info = resp.get("content")
+            if isinstance(content_info, dict) and content_info.get("sha"):
+                self._sha = content_info["sha"]
+            return
+
+        # Bootstrap the orphan state branch on the very first save.
+        _, blob = self._request(
+            "POST",
+            f"/repos/{self.repo}/git/blobs",
+            body={"content": encoded, "encoding": "base64"},
+        )
+        blob_sha = blob["sha"]
+        _, tree = self._request(
+            "POST",
+            f"/repos/{self.repo}/git/trees",
+            body={
+                "tree": [
+                    {
+                        "path": self.path,
+                        "mode": "100644",
+                        "type": "blob",
+                        "sha": blob_sha,
+                    }
+                ]
+            },
+        )
+        _, commit = self._request(
+            "POST",
+            f"/repos/{self.repo}/git/commits",
+            body={
+                "message": "Initialize digest state",
+                "tree": tree["sha"],
+                "parents": [],
+            },
+        )
+        self._request(
+            "POST",
+            f"/repos/{self.repo}/git/refs",
+            body={"ref": f"refs/heads/{self.branch}", "sha": commit["sha"]},
+        )
+        self._branch_exists = True
+        self._sha = blob_sha
+
+
+def create_state_store():
+    """Return GitHubStateStore when STATE_GITHUB_REPO is configured, else LocalFileStateStore."""
+    repo = os.environ.get("STATE_GITHUB_REPO") or STATE_GITHUB_REPO
+    state_file = os.environ.get("STATE_FILE") or STATE_FILE
+    if repo:
+        token = os.environ.get("STATE_GITHUB_TOKEN") or STATE_GITHUB_TOKEN
+        branch = os.environ.get("STATE_GITHUB_BRANCH") or STATE_GITHUB_BRANCH
+        if not token:
+            raise StateStoreError("STATE_GITHUB_REPO is set but STATE_GITHUB_TOKEN is empty")
+        return GitHubStateStore(repo=repo, token=token, branch=branch, path=state_file)
+    return LocalFileStateStore(state_file)
 
 
 def resolve_scan_window(
@@ -320,98 +526,295 @@ def resolve_scan_window(
     return window_start, window_end, False
 
 
-def build_search_terms(
-    handles: list[str], window_start: datetime, window_end: datetime
-) -> list[str]:
-    # since_time/until_time take unix epochs and are precise to the second, so
-    # short scan windows never re-fetch (and re-pay for) earlier same-day posts.
-    since = int(window_start.timestamp())
-    until = int(window_end.timestamp())
-    search_terms = []
-    for chunk in chunk_handles(handles, chunk_size=8):
-        sub_query = " OR ".join(f"from:{h}" for h in chunk)
-        search_terms.append(
-            f"({sub_query}) -filter:replies since_time:{since} until_time:{until}"
-        )
-    return search_terms
+def max_pages_per_handle(window_hours: float = 24.0) -> int:
+    """Pagination ceiling per handle scaled by scanned-window length."""
+    scaled = math.ceil(MAX_PAGES_PER_HANDLE_PER_DAY * window_hours / 24.0)
+    cap = MAX_PAGES_PER_HANDLE_PER_DAY * MAX_PAGES_WINDOW_CAP_DAYS
+    return max(MAX_PAGES_PER_HANDLE_FLOOR, min(scaled, cap))
 
 
-def max_items_budget(handle_count: int, window_hours: float = 24.0) -> int:
-    """Result cap scaled by handle count and scanned-window length."""
-    scaled = math.ceil(MAX_ITEMS_PER_HANDLE * handle_count * window_hours / 24.0)
-    cap = MAX_ITEMS_PER_HANDLE * handle_count * MAX_ITEMS_WINDOW_CAP_DAYS
-    return max(MAX_ITEMS_FLOOR, min(scaled, cap))
+def _read_http_error_json(err: urllib.error.HTTPError) -> dict:
+    try:
+        raw = err.read().decode("utf-8", errors="replace")
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
 
 
-def trigger_apify_scrape(
-    client: ApifyClient,
-    handles: list[str],
-    window_start: datetime,
-    window_end: datetime,
-    max_items: int,
-) -> tuple[str, str | None]:
-    """Run the actor; return (dataset_id, unread_accounts_message(...))."""
-    search_terms = build_search_terms(handles, window_start, window_end)
+def _retry_wait_seconds(err: urllib.error.HTTPError, body: dict, attempt: int) -> float:
+    candidate = None
+    if err.headers:
+        candidate = err.headers.get("Retry-After")
+    if candidate is None:
+        candidate = body.get("retry_after_seconds")
+    if candidate is not None:
+        try:
+            seconds = float(candidate)
+            if seconds > 0:
+                return min(max(seconds, 1.0), TWITTERAPIS_MAX_RETRY_WAIT)
+        except (TypeError, ValueError):
+            pass
+    return min(TWITTERAPIS_RETRY_BASE_DELAY * (2**attempt), TWITTERAPIS_MAX_RETRY_WAIT)
 
-    actor_input = {
-        "searchTerms": search_terms,
-        "maxItems": max_items,
-        "sort": "Latest",
-        # Dropped by the actor before billing and before counting toward maxItems.
-        "tweetTypes": {"excludeRetweets": True},
+
+def _twitterapis_get(
+    url: str, params: dict | None = None, api_key: str | None = None
+) -> dict:
+    """Perform one authenticated GET against TwitterAPIs.com with bounded retries."""
+    key = api_key if api_key is not None else (os.environ.get("TWITTERAPIS_KEY") or TWITTERAPIS_KEY)
+    if not key:
+        raise TwitterAPIsError("TWITTERAPIS_KEY is not configured", status_code=401, fatal=True)
+
+    full_url = url
+    if params:
+        query_items = {k: str(v) for k, v in params.items() if v is not None and str(v) != ""}
+        if query_items:
+            full_url = f"{url}?{urllib.parse.urlencode(query_items)}"
+
+    # The key goes only in the Authorization header, never in the URL or error messages.
+    headers = {
+        "Authorization": f"Bearer {key}",
+        "Accept": "application/json",
+        "User-Agent": "x-digest",
     }
 
-    print(
-        "Triggering synchronous run on Apify "
-        f"({window_start.astimezone(timezone.utc):%Y-%m-%d %H:%M:%S} UTC through "
-        f"{window_end.astimezone(timezone.utc):%Y-%m-%d %H:%M:%S} UTC, "
-        f"maxItems={max_items})..."
-    )
-    actor_client = client.actor("xquik/x-tweet-scraper")
-    # Timeout parameter names differ between apify-client 1.x/2.x (ints) and
-    # 3.x (timedeltas), so pick whichever this installed version accepts.
-    call_params = inspect.signature(actor_client.call).parameters
-    # No "build" or memory argument: the actor's defaults (its "latest" build,
-    # 256 MB) are what its maintainer supports.
-    call_kwargs = {"run_input": actor_input}
-    if "run_timeout" in call_params:  # apify-client 3.x
-        call_kwargs["run_timeout"] = timedelta(seconds=ACTOR_TIMEOUT_SECONDS)
-        call_kwargs["wait_duration"] = timedelta(seconds=ACTOR_WAIT_SECONDS)
-    else:  # apify-client 1.x / 2.x
-        call_kwargs["timeout_secs"] = ACTOR_TIMEOUT_SECONDS
-        call_kwargs["wait_secs"] = ACTOR_WAIT_SECONDS
-    run = actor_client.call(**call_kwargs)
+    for attempt in range(TWITTERAPIS_MAX_RETRIES + 1):
+        request = urllib.request.Request(full_url, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(request, timeout=TWITTERAPIS_TIMEOUT_SECONDS) as resp:
+                data = json.load(resp)
+        except urllib.error.HTTPError as e:
+            body = _read_http_error_json(e)
+            detail = body.get("message") or body.get("error") or e.reason or f"HTTP {e.code}"
+            if e.code == 401:
+                raise TwitterAPIsError(
+                    f"TwitterAPIs authentication failed (HTTP 401): {detail}",
+                    status_code=401,
+                    fatal=True,
+                ) from e
+            # After 60 unpaid 402s in a minute, TwitterAPIs answers 429 with top_up_url.
+            if e.code == 402 or (e.code == 429 and body.get("top_up_url")):
+                top_up = body.get("top_up_url") or TWITTERAPIS_TOP_UP_URL
+                raise TwitterAPIsError(
+                    f"TwitterAPIs out of credits (HTTP {e.code}): {detail}. Top up at {top_up}",
+                    status_code=e.code,
+                    fatal=True,
+                ) from e
+            if e.code in (400, 403, 404):
+                raise TwitterAPIsError(
+                    f"HTTP {e.code}: {detail}",
+                    status_code=e.code,
+                    fatal=False,
+                ) from e
+            if (e.code == 429 or 500 <= e.code < 600) and attempt < TWITTERAPIS_MAX_RETRIES:
+                wait = _retry_wait_seconds(e, body, attempt)
+                print(
+                    f"Warning: TwitterAPIs HTTP {e.code} ({attempt + 1}/{TWITTERAPIS_MAX_RETRIES + 1}); "
+                    f"retrying in {wait:.1f}s..."
+                )
+                time.sleep(wait)
+                continue
+            raise TwitterAPIsError(
+                f"HTTP {e.code}: {detail}",
+                status_code=e.code,
+                fatal=False,
+            ) from e
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            if attempt < TWITTERAPIS_MAX_RETRIES:
+                wait = min(TWITTERAPIS_RETRY_BASE_DELAY * (2**attempt), TWITTERAPIS_MAX_RETRY_WAIT)
+                print(
+                    f"Warning: TwitterAPIs network error ({attempt + 1}/{TWITTERAPIS_MAX_RETRIES + 1}); "
+                    f"retrying in {wait:.1f}s: {e}"
+                )
+                time.sleep(wait)
+                continue
+            raise TwitterAPIsError(f"Network error: {e}", status_code=None, fatal=False) from e
+        except ValueError as e:
+            raise TwitterAPIsError(f"Invalid JSON response: {e}", status_code=None, fatal=False) from e
 
-    if isinstance(run, dict):
-        dataset_id = run.get("defaultDatasetId") or run.get("default_dataset_id")
-    else:
-        dataset_id = getattr(run, "default_dataset_id", None) or getattr(
-            run, "defaultDatasetId", None
-        )
-    if not dataset_id:
-        raise RuntimeError("Apify actor completed without a default dataset ID")
-    return dataset_id, unread_accounts_message(client, run)
+        if not isinstance(data, dict):
+            raise TwitterAPIsError("Unexpected non-object JSON response from TwitterAPIs")
+        return data
+
+    raise TwitterAPIsError("TwitterAPIs request failed after retries")
 
 
-def unread_accounts_message(client: ApifyClient, run) -> str | None:
-    """Return the actor's status message when the run skipped some accounts.
+def _page_reached_window_start(
+    tweets: list[dict], window_start: datetime | None, page_index: int
+) -> bool:
+    """True when this timeline page has crossed older than window_start.
 
-    The actor reports SUCCEEDED even when Xquik refused most requests (HTTP 503
-    "busy"). Only its run-report record says so, with outcome "partial"; a
-    protected account alone still reports "complete".
+    On page 0, index 0 may be a pinned tweet out of chronological order, so skip
+    index 0 when checking dates if there are other dated items on the page.
     """
-    store_id = _field(run, "default_key_value_store_id", "defaultKeyValueStoreId")
-    record = client.key_value_store(store_id).get_record("run-report") if store_id else None
-    report = _field(record, "value", "value") if record else None
-    if not isinstance(report, dict) or report.get("outcome") != "partial":
-        return None
-    return _field(run, "status_message", "statusMessage") or "Run outcome: partial."
+    if window_start is None:
+        return False
+    window_start_utc = window_start.astimezone(timezone.utc)
+    dated = []
+    for idx, item in enumerate(tweets):
+        if not isinstance(item, dict):
+            continue
+        dt = parse_post_date(
+            item.get("created_at")
+            or item.get("createdAt")
+            or item.get("date")
+            or item.get("timestamp")
+        )
+        if dt is not None:
+            dated.append((idx, dt.astimezone(timezone.utc)))
+    if not dated:
+        return False
+    check_dts = [dt for _, dt in (dated[1:] if page_index == 0 and len(dated) > 1 and dated[0][0] == 0 else dated)]
+    return any(dt < window_start_utc for dt in check_dts)
 
 
-def fetch_dataset_items(client: ApifyClient, dataset_id: str):
-    print(f"Fetching dataset items from ID: {dataset_id}")
-    dataset = client.dataset(dataset_id)
-    return dataset.list_items().items
+def fetch_handle_tweets(
+    handle: str,
+    window_start: datetime | None,
+    max_pages: int,
+    api_key: str | None = None,
+) -> tuple[list[dict], bool, int]:
+    """Page through one user's public timeline until window_start or exhaustion.
+
+    Returns (tweets, truncated, calls_made).
+    """
+    collected: list[dict] = []
+    cursor = ""
+    seen_cursors: set[str] = set()
+    calls_made = 0
+    truncated = False
+
+    for page_index in range(max_pages):
+        params = {"username": handle}
+        if cursor:
+            params["cursor"] = cursor
+        data = _twitterapis_get(TWITTERAPIS_USER_TWEETS_URL, params=params, api_key=api_key)
+        calls_made += 1
+
+        page_tweets = data.get("tweets")
+        if not isinstance(page_tweets, list) or not page_tweets:
+            break
+        collected.extend(page_tweets)
+
+        if _page_reached_window_start(page_tweets, window_start, page_index):
+            break
+
+        next_cursor = data.get("next_cursor")
+        has_more = data.get("has_more")
+        if has_more is False or not next_cursor or next_cursor in seen_cursors:
+            break
+
+        if page_index == max_pages - 1:
+            truncated = True
+            break
+
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+
+    return collected, truncated, calls_made
+
+
+def fetch_twitterapis_posts(
+    handles: list[str],
+    window_start: datetime | None,
+    window_end: datetime | None,
+    max_pages: int,
+    api_key: str | None = None,
+) -> tuple[list[dict], list[str], str | None]:
+    """Fetch timeline posts for all monitored handles from TwitterAPIs.com.
+
+    Returns (raw_posts, warnings, partial_message). Fatal auth/credit errors
+    propagate immediately. Per-handle 400/403/404 errors warn without blocking
+    the scan window; transient per-handle failures return partial_message so
+    collected posts still go out while the scan window holds for the next run.
+    """
+    if window_start is not None and window_end is not None:
+        print(
+            f"Fetching timelines for {len(handles)} handle(s) from TwitterAPIs.com "
+            f"({window_start.astimezone(timezone.utc):%Y-%m-%d %H:%M:%S} UTC through "
+            f"{window_end.astimezone(timezone.utc):%Y-%m-%d %H:%M:%S} UTC, "
+            f"max_pages={max_pages})..."
+        )
+    else:
+        print(
+            f"Fetching timelines for {len(handles)} handle(s) from TwitterAPIs.com "
+            f"(max_pages={max_pages})..."
+        )
+
+    raw_posts: list[dict] = []
+    permanent_failures: list[tuple[str, str]] = []
+    transient_failures: list[tuple[str, str]] = []
+    truncated_handles: list[str] = []
+    succeeded_handles = 0
+    total_calls = 0
+
+    for handle in handles:
+        try:
+            tweets, truncated, calls = fetch_handle_tweets(
+                handle, window_start, max_pages, api_key=api_key
+            )
+        except TwitterAPIsError as e:
+            if e.fatal:
+                raise
+            if e.status_code in (400, 403, 404):
+                print(f"Warning: Skipped @{handle}: {e}")
+                permanent_failures.append((handle, str(e)))
+            else:
+                print(f"Warning: Transient failure reading @{handle}: {e}")
+                transient_failures.append((handle, str(e)))
+            continue
+
+        succeeded_handles += 1
+        total_calls += calls
+        raw_posts.extend(tweets)
+        if truncated:
+            truncated_handles.append(handle)
+
+    print(
+        f"Fetched {len(raw_posts)} raw item(s) across {succeeded_handles}/{len(handles)} "
+        f"handle(s) in {total_calls} API call(s)."
+    )
+
+    if succeeded_handles == 0:
+        all_errors = transient_failures + permanent_failures
+        summary = "; ".join(f"@{h}: {err}" for h, err in all_errors[:3])
+        raise TwitterAPIsError(f"Could not read any monitored handle ({summary})")
+
+    fetch_warnings: list[str] = []
+    for handle, err in permanent_failures:
+        fetch_warnings.append(
+            f"Skipped @{handle} ({err}). Check whether the account is protected, renamed, or suspended."
+        )
+    if truncated_handles:
+        handle_list = ", ".join(f"@{h}" for h in truncated_handles)
+        fetch_warnings.append(
+            f"Reached the {max_pages}-page cap for {handle_list}; some older posts in the window may be missing."
+        )
+
+    partial_message = None
+    if transient_failures:
+        partial_message = "; ".join(f"@{h} ({err})" for h, err in transient_failures)
+
+    return raw_posts, fetch_warnings, partial_message
+
+
+def load_input_file(filepath: str | Path) -> list:
+    """Load saved raw tweet items from a local JSON file (list or {tweets: [...]})."""
+    print(f"Loading raw items from file: {filepath}")
+    data = json.loads(Path(filepath).read_text(encoding="utf-8"))
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict) and isinstance(data.get("tweets"), list):
+        return data["tweets"]
+    raise ValueError(f"Input file must contain a JSON list or an object with a 'tweets' list: {filepath}")
+
+
+def save_raw_items(filepath: str | Path, raw_items: list):
+    target = Path(filepath)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(raw_items, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"Saved {len(raw_items)} raw item(s) to {target}")
 
 
 _URL_RE = re.compile(r"https?://\S+")
@@ -464,6 +867,14 @@ def one_line(text: str) -> str:
     return flat if len(flat) <= SNIPPET_CHARS else flat[: SNIPPET_CHARS - 1].rstrip() + "…"
 
 
+def _first_present(mapping: dict, *keys):
+    """Return the first key in mapping whose value is not None."""
+    for key in keys:
+        if key in mapping and mapping[key] is not None:
+            return mapping[key]
+    return None
+
+
 def parse_post_items(
     raw_items: list,
     seen_ids: set,
@@ -472,13 +883,15 @@ def parse_post_items(
     window_end: datetime | None = None,
     excluded_keywords: dict | None = None,
 ):
-    """Parse actor items into posts.
+    """Parse scraped tweet items into normalized posts.
 
     Returns (new_posts, stats). stats counts dropped items by reason so the
-    email can surface actor output-shape drift instead of hiding it in logs.
+    email can surface upstream output-shape drift instead of hiding it in logs.
     """
     new_posts = []
     stats = {
+        "retweet": 0,
+        "reply": 0,
         "unmonitored": 0,
         "bad_timestamp": 0,
         "outside_window": 0,
@@ -488,6 +901,8 @@ def parse_post_items(
     }
 
     for item in raw_items:
+        if not isinstance(item, dict):
+            continue
         pid = str(
             item.get("id")
             or item.get("id_str")
@@ -496,6 +911,15 @@ def parse_post_items(
             or ""
         )
         if not pid or pid in seen_ids:
+            continue
+
+        # /twitter/user/tweets returns an account's full timeline including retweets and
+        # replies; drop them client-side before author/window checks.
+        if item.get("is_retweet") or item.get("isRetweet") or item.get("retweeted_tweet"):
+            stats["retweet"] += 1
+            continue
+        if item.get("is_reply") or item.get("isReply") or item.get("in_reply_to_status_id"):
+            stats["reply"] += 1
             continue
 
         author_data = item.get("author")
@@ -560,26 +984,39 @@ def parse_post_items(
                 print(f"Ignored item outside the UTC digest window (ID: {pid})")
                 continue
 
-        quoted_data = item.get("quoted_tweet")
+        quoted_data = (
+            item.get("quoted_tweet")
+            or item.get("quotedTweet")
+            or item.get("quoted_status")
+        )
         quoted = None
         if isinstance(quoted_data, dict):
             quoted_author = quoted_data.get("author")
             quoted_author = quoted_author if isinstance(quoted_author, dict) else {}
-            quoted_text = html.unescape(fix_mojibake((quoted_data.get("text") or "").strip()))
+            quoted_text = html.unescape(
+                fix_mojibake((quoted_data.get("text") or quoted_data.get("full_text") or "").strip())
+            )
             quoted = {
                 "author": quoted_author.get("username") or quoted_author.get("userName") or "",
                 "text": quoted_text,
                 "snippet": one_line(quoted_text),
             }
-        is_quote = bool(item.get("isQuoteStatus")) or quoted is not None
+        is_quote = bool(
+            item.get("is_quote") or item.get("isQuoteStatus") or item.get("isQuote")
+        ) or quoted is not None
 
-        # Likes per view, not raw likes: posts are scored once, at scrape time,
-        # and raw likes grow with age.
-        views = item.get("viewCount")
+        # Likes per view when views are available; fall back to likes when a read
+        # omits view_count (documented as normal on the first page of /user/tweets).
+        views = _first_present(item, "view_count", "viewCount", "views")
+        likes_raw = _first_present(item, "favorite_count", "likeCount", "likes")
+        try:
+            likes = float(likes_raw or 0)
+        except (TypeError, ValueError):
+            likes = 0.0
         if views is None:
             stats["no_view_count"] += 1
         try:
-            like_rate = float(item.get("likeCount") or 0) / float(views) if views else 0.0
+            like_rate = likes / float(views) if views else 0.0
         except (TypeError, ValueError, ZeroDivisionError):
             like_rate = 0.0
 
@@ -593,6 +1030,8 @@ def parse_post_items(
             "time_str": format_post_time(created_at),
             "quoted": quoted,
             "short_quote": is_quote and len(_URL_RE.sub("", text).strip()) < SHORT_QUOTE_CHARS,
+            "has_views": views is not None,
+            "likes": likes,
             "like_rate": like_rate,
             "snippet": one_line(text),
         })
@@ -601,24 +1040,28 @@ def parse_post_items(
     return new_posts, stats
 
 
-def drift_warnings(stats: dict) -> list[str]:
-    """Warnings for stats that usually mean the actor's output shape changed.
-    Outside-window, emoji-only, and keyword drops are normal and stay in logs."""
+def drift_warnings(stats: dict, report_missing_views: bool = False) -> list[str]:
+    """Warnings for stats that usually mean the API output shape changed.
+
+    Retweet, reply, outside-window, emoji-only, and keyword drops are normal and
+    stay in logs. Missing view counts are normal on page 1 of /user/tweets, so
+    they only warn when report_missing_views is set.
+    """
     warnings = []
     if stats.get("unmonitored"):
         warnings.append(
             f"{stats['unmonitored']} scraped item(s) were dropped because the author "
-            "was missing or not in handles.txt - the actor's output shape may have changed."
+            "was missing or not in handles.txt - the scraper output shape may have changed."
         )
     if stats.get("bad_timestamp"):
         warnings.append(
             f"{stats['bad_timestamp']} scraped item(s) were dropped due to a missing "
-            "or unparseable timestamp - the actor's output shape may have changed."
+            "or unparseable timestamp - the scraper output shape may have changed."
         )
-    if stats.get("no_view_count"):
+    if report_missing_views and stats.get("no_view_count"):
         warnings.append(
-            f"{stats['no_view_count']} post(s) had no view count, so they rank last "
-            "among their author's posts - the actor's output shape may have changed."
+            f"{stats['no_view_count']} post(s) had no view count, so they rank by likes "
+            "instead of likes per view."
         )
     return warnings
 
@@ -648,8 +1091,9 @@ def group_posts_by_author(posts: list) -> list:
 def pick_top_posts(posts: list) -> tuple[list, list]:
     """Split posts into (top picks, the rest). Each author keeps their
     TOP_POSTS_PER_AUTHOR best posts, ranked by model relevance when scored,
-    then likes per view. Short quote posts and posts scored below
-    MIN_RELEVANCE never make top picks. The rest is sorted by author, then time."""
+    then likes per view (falling back to likes if view counts are missing for
+    the group). Short quote posts and posts scored below MIN_RELEVANCE never
+    make top picks. The rest is sorted by author, then time."""
     by_author: dict[str, list] = {}
     for post in posts:
         if not post.get("short_quote") and (post.get("relevance") or MIN_RELEVANCE) >= MIN_RELEVANCE:
@@ -657,10 +1101,23 @@ def pick_top_posts(posts: list) -> tuple[list, list]:
 
     top_ids = set()
     for group in by_author.values():
-        group.sort(
-            key=lambda p: (p.get("relevance") or MIN_RELEVANCE, p.get("like_rate") or 0.0),
-            reverse=True,
-        )
+        if all(p.get("has_views", True) for p in group):
+            group.sort(
+                key=lambda p: (
+                    p.get("relevance") or MIN_RELEVANCE,
+                    p.get("like_rate") or 0.0,
+                    p.get("likes") or 0.0,
+                ),
+                reverse=True,
+            )
+        else:
+            group.sort(
+                key=lambda p: (
+                    p.get("relevance") or MIN_RELEVANCE,
+                    p.get("likes") or 0.0,
+                ),
+                reverse=True,
+            )
         top_ids.update(p["id"] for p in group[:TOP_POSTS_PER_AUTHOR])
 
     top = [p for p in posts if p["id"] in top_ids]
@@ -772,41 +1229,41 @@ def score_posts(posts: list) -> str | None:
     return None
 
 
-def _field(obj, snake: str, camel: str):
-    """Read a field from an apify-client model (3.x) or a plain dict (1.x/2.x)."""
-    if isinstance(obj, dict):
-        return obj.get(snake, obj.get(camel))
-    return getattr(obj, snake, None) or getattr(obj, camel, None)
-
-
-def fetch_apify_usage(client: ApifyClient):
-    """Return (usage, warning). usage is None when the account data is unavailable."""
+def fetch_twitterapis_usage(api_key: str | None = None) -> tuple[dict | None, list[str]]:
+    """Return (usage, warnings) from TwitterAPIs.com's free /account/me endpoint."""
+    key = api_key if api_key is not None else (os.environ.get("TWITTERAPIS_KEY") or TWITTERAPIS_KEY)
+    if not key:
+        return None, []
     try:
-        account_limits = client.user().limits()
-        current = _field(account_limits, "current", "current")
-        limits = _field(account_limits, "limits", "limits")
-        used = float(_field(current, "monthly_usage_usd", "monthlyUsageUsd") or 0.0)
-        limit = float(_field(limits, "max_monthly_usage_usd", "maxMonthlyUsageUsd") or 0.0)
+        data = _twitterapis_get(TWITTERAPIS_ACCOUNT_URL, api_key=key)
+        remaining = float(data.get("credits_remaining") or 0.0)
+        used = float(data.get("credits_used") or 0.0)
     except Exception as e:
-        return None, f"Apify usage data is unavailable: {e}"
+        return None, [f"TwitterAPIs balance data is unavailable: {e}"]
 
-    percent = (used / limit * 100.0) if limit else 0.0
+    total = remaining + used
+    remaining_pct = (remaining / total * 100.0) if total > 0 else 0.0
 
-    if percent >= 90:
+    usage_warnings: list[str] = []
+    if remaining < LOW_BALANCE_WARNING_USD:
         bar_color = "#f4212e"
-    elif percent >= 70:
+        usage_warnings.append(
+            f"TwitterAPIs credit balance is low (${remaining:.2f} remaining). "
+            f"Top up at {TWITTERAPIS_TOP_UP_URL}."
+        )
+    elif remaining < 1.0:
         bar_color = "#e65100"
     else:
         bar_color = "#1d9bf0"
 
     return {
+        "remaining_usd": remaining,
         "used_usd": used,
-        "limit_usd": limit,
-        "percent": percent,
+        "total_usd": total,
         # Clamp the bar so it never overflows its container.
-        "bar_pct": min(percent, 100.0),
+        "bar_pct": min(max(remaining_pct, 0.0), 100.0),
         "bar_color": bar_color,
-    }, None
+    }, usage_warnings
 
 
 def render_html_template(
@@ -911,8 +1368,8 @@ def build_plain_digest(
 
     if usage:
         lines += [
-            f"Apify usage this month: ${usage['used_usd']:.2f} of "
-            f"${usage['limit_usd']:.2f} ({usage['percent']:.1f}%)",
+            f"TwitterAPIs credits: ${usage['remaining_usd']:.2f} remaining "
+            f"(${usage['used_usd']:.2f} used)",
             "",
         ]
 
@@ -1032,28 +1489,33 @@ def main():
     job_start = datetime.now(display_timezone())
     parser = argparse.ArgumentParser(description="Send X Digest Email")
     parser.add_argument(
-        "--dataset-id",
-        dest="dataset_id",
-        help="Apify Dataset ID from a completed run (skips running the scraper)",
+        "--input-file",
+        dest="input_file",
+        help="Path to a JSON file of saved raw tweets (skips calling TwitterAPIs.com)",
+        default=None,
+    )
+    parser.add_argument(
+        "--save-raw",
+        dest="save_raw",
+        help="Optional path to save fetched raw tweets as JSON for later replay",
         default=None,
     )
     parser.add_argument(
         "--window-date",
         dest="window_date",
         help="UTC day (YYYY-MM-DD) to keep posts from, instead of the sliding "
-        "window since the last run. With --dataset-id and no --window-date, "
+        "window since the last run. With --input-file and no --window-date, "
         "window filtering is skipped entirely (de-duplication still applies).",
         default=None,
     )
     args = parser.parse_args()
 
-    validate_environment()
-    client = ApifyClient(APIFY_TOKEN)
+    validate_environment(require_scraper=not args.input_file)
     job_start_utc = job_start.astimezone(timezone.utc)
 
     # Run mode: "sliding" scans since the last run (the normal cron path),
-    # "pinned" filters to one explicit UTC day, "replay" reuses a dataset with
-    # no window filter. Only sliding runs advance the stored scan metadata.
+    # "pinned" filters to one explicit UTC day, "replay" reuses a saved JSON file
+    # with no window filter. Only sliding runs advance the stored scan metadata.
     if args.window_date:
         mode = "pinned"
         try:
@@ -1063,7 +1525,7 @@ def main():
         except ValueError:
             parser.error(f"--window-date must be YYYY-MM-DD, got {args.window_date!r}")
         window_end = window_start + timedelta(days=1)
-    elif args.dataset_id:
+    elif args.input_file:
         mode = "replay"
         window_start = window_end = None
     else:
@@ -1072,19 +1534,19 @@ def main():
 
     warnings: list[str] = []
 
-    # 1. State store. Fail fast on API errors: scraping without dedup state
+    # 1. State store. Fail fast on read errors: scraping without dedup state
     # burns credits, risks duplicate emails, and a later save would overwrite
     # the remembered IDs with a partial list.
     try:
-        kvs_client = get_state_store_client(client)
-        stored_seen_ids = load_seen_ids(kvs_client)
-        run_metadata = load_run_metadata(kvs_client) if mode == "sliding" else None
+        state_store = create_state_store()
+        raw_state = state_store.load()
+        stored_seen_ids = extract_seen_ids(raw_state)
+        run_metadata = extract_run_metadata(raw_state) if mode == "sliding" else None
     except Exception as e:
         error = f"State store unavailable: {type(e).__name__}: {e}"
         print(f"Error: {error}")
-        usage, usage_warning = fetch_apify_usage(client)
-        if usage_warning:
-            warnings.append(usage_warning)
+        usage, usage_warnings = fetch_twitterapis_usage()
+        warnings.extend(usage_warnings)
         send_email(
             [],
             scrape_error=error,
@@ -1118,14 +1580,14 @@ def main():
     else:  # replay
         digest_date_str = previous_utc_day()[0].strftime("%Y-%m-%d")
         subject_label = "replay"
-        window_str = "No window filter (replayed dataset)"
+        window_str = "No window filter (replayed file)"
 
-    # 2. Scrape or Fetch, then Parse & Filter.
+    # 2. Fetch timelines (or load saved JSON), then Parse & Filter.
     # A failure here still produces an email that carries the error banner.
     new_posts = []
     scrape_error = None
     scrape_empty = False
-    scrape_partial = None  # the actor's message when it skipped some accounts
+    scrape_partial = None  # failed handles when transient errors skip some accounts
     hold_note = (
         " The scan window was not moved forward, so the next run scans this interval again."
         if mode == "sliding"
@@ -1138,31 +1600,31 @@ def main():
             window_hours = (window_end - window_start).total_seconds() / 3600.0
         else:
             window_hours = 24.0
-        max_items = max_items_budget(len(handles), window_hours)
-        dataset_id = args.dataset_id
-        if not dataset_id:
-            dataset_id, scrape_partial = trigger_apify_scrape(
-                client, handles, window_start, window_end, max_items
-            )
+        max_pages = max_pages_per_handle(window_hours)
 
-        raw_posts = fetch_dataset_items(client, dataset_id)
-        # A broken actor build returns an empty dataset and still reports
-        # SUCCEEDED, which looks exactly like a quiet window. Flag it.
+        if args.input_file:
+            raw_posts = load_input_file(args.input_file)
+            fetch_warnings = []
+        else:
+            raw_posts, fetch_warnings, scrape_partial = fetch_twitterapis_posts(
+                handles, window_start, window_end, max_pages
+            )
+            if args.save_raw:
+                save_raw_items(args.save_raw, raw_posts)
+
+        warnings.extend(fetch_warnings)
+        # /twitter/user/tweets returns recent history even on quiet windows, so
+        # zero raw items across all handles signals a real upstream problem.
         scrape_empty = not raw_posts
         if scrape_partial:
             warnings.append(
                 "The scraper could not read every account, so posts may be missing. "
-                f"Actor said: {scrape_partial}{hold_note}"
+                f"Failed handles: {scrape_partial}{hold_note}"
             )
         elif scrape_empty:
             warnings.append(
-                "The scraper returned no items at all. A quiet window can do this, "
-                f"but repeated empty runs usually mean the Apify actor is broken.{hold_note}"
-            )
-        elif not args.dataset_id and len(raw_posts) >= max_items:
-            warnings.append(
-                f"The scrape returned the full result cap of {max_items} items; "
-                "some posts may be missing from this digest."
+                "The scraper returned no items at all across the monitored accounts."
+                f"{hold_note}"
             )
         new_posts, parse_stats = parse_post_items(
             raw_posts,
@@ -1186,14 +1648,14 @@ def main():
         print(f"Warning: {relevance_warning}")
         warnings.append(relevance_warning)
 
-    # 4. Account usage for the email footer
-    usage, usage_warning = fetch_apify_usage(client)
-    if usage_warning:
+    # 4. Account balance for the email footer (free /account/me call).
+    usage, usage_warnings = fetch_twitterapis_usage()
+    for usage_warning in usage_warnings:
         print(f"Warning: {usage_warning}")
         warnings.append(usage_warning)
 
     # 5. Deliver & Persist. The digest is sent on every run, even with no posts,
-    # so the Apify usage footer stays visible.
+    # so the credit balance footer stays visible.
     sent = send_email(
         new_posts,
         today_str=digest_date_str,
@@ -1210,29 +1672,35 @@ def main():
     # metadata advances on every clean sliding run - including zero-post runs -
     # or the same interval would be re-scanned forever. Failed sends, scrape
     # errors, and empty or partial scrapes do not advance it, so that interval is
-    # re-scanned next run (after an actor outage, the fixed run backfills it).
+    # re-scanned next run (after an outage, the fixed run backfills it).
     save_failed = False
     if sent:
         try:
+            next_state = dict(raw_state) if isinstance(raw_state, dict) else {}
+            state_changed = False
             if new_posts:
-                save_seen_ids(
-                    kvs_client,
-                    [*stored_seen_ids, *(post["id"] for post in new_posts)],
+                next_state["seen_post_ids"] = prune_seen_ids(
+                    [*stored_seen_ids, *(post["id"] for post in new_posts)]
                 )
+                state_changed = True
             else:
                 print("No new posts.")
+
             if mode == "sliding" and scrape_partial:
                 print("Scan window not advanced: the scraper skipped some accounts.")
             elif mode == "sliding" and scrape_empty:
                 print("Scan window not advanced: the scraper returned no items.")
             elif mode == "sliding" and not scrape_error:
-                save_run_metadata(
-                    kvs_client,
+                next_state["run_metadata"] = build_run_metadata(
                     window_start,
                     window_end,
                     job_start_utc,
                     datetime.now(timezone.utc),
                 )
+                state_changed = True
+
+            if state_changed:
+                state_store.save(next_state)
         except Exception as e:
             save_failed = True
             print(

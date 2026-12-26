@@ -7,6 +7,7 @@ on:
   workflow_call:
     inputs:
       dataset_id:
+        description: 'Legacy Apify Dataset ID (only used when rolling back to v1.x via ref)'
         type: string
         required: false
         default: ''
@@ -20,8 +21,11 @@ on:
         required: false
         default: ''
     secrets:
+      TWITTERAPIS_KEY:
+        required: false
+      # Legacy: only needed when rolling back to a v1.x release via `ref`.
       APIFY_TOKEN:
-        required: true
+        required: false
       GMAIL_USER:
         required: true
       GMAIL_APP_PASS:
@@ -36,6 +40,9 @@ jobs:
   digest:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # Needed so digest.py can read/write state.json on the caller's `state` branch.
+    permissions:
+      contents: write
 
     steps:
       # In a called workflow this is the caller's repository, which has handles.txt.
@@ -72,11 +79,14 @@ jobs:
       # an inline script header still run in script mode (rollback via `ref`).
       - name: Run digest script
         env:
+          TWITTERAPIS_KEY: ${{ secrets.TWITTERAPIS_KEY }}
           APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
           GMAIL_USER: ${{ secrets.GMAIL_USER }}
           GMAIL_APP_PASS: ${{ secrets.GMAIL_APP_PASS }}
           RECIPIENT_EMAIL: ${{ secrets.RECIPIENT_EMAIL }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          STATE_GITHUB_REPO: ${{ github.repository }}
+          STATE_GITHUB_TOKEN: ${{ github.token }}
           # Passed via env (not inline interpolation) to avoid shell injection.
           DATASET_ID: ${{ inputs.dataset_id }}
           WINDOW_DATE: ${{ inputs.window_date }}
@@ -87,9 +97,8 @@ jobs:
             window_args=(--window-date "$WINDOW_DATE")
           fi
           if [ -n "$DATASET_ID" ]; then
-            echo "Running with provided dataset ID: $DATASET_ID"
+            echo "Running with provided legacy dataset ID: $DATASET_ID"
             uv run --project app app/digest.py --dataset-id "$DATASET_ID" "${window_args[@]}"
           else
-            echo "No dataset ID passed. Executing full scrape..."
             uv run --project app app/digest.py "${window_args[@]}"
           fi

@@ -11,7 +11,8 @@ from a sliding window. The window starts where the previous run stopped and ends
 start time of the current run. The job removes posts that it sent before. It groups the
 new posts by author and sends the result through Gmail.
 
-The email also shows the current monthly Apify usage when that data is available.
+The email also shows your remaining TwitterAPIs.com credit balance when that data is
+available.
 
 This document uses ASD-STE100 Simplified Technical English.
 
@@ -19,14 +20,17 @@ This document uses ASD-STE100 Simplified Technical English.
 
 - **Sliding scan window.** Each run scans the time since the previous run. A missed run
   loses no posts, and the scheduler can use any interval.
-- **Cost control.** The search queries have time bounds that are precise to the second,
-  and an item budget limits each paid scrape.
-- **Safe state.** If the program cannot read its state, it stops before the paid scrape.
-  It saves post IDs only after Gmail accepts the email.
+- **Direct timeline reads.** The program reads each account's public timeline through
+  TwitterAPIs.com (`GET /twitter/user/tweets`), avoiding X search index gaps and search
+  sampling limits. A per-handle page cap limits the cost of each run.
+- **Safe state.** State lives in a local `state.json` file or on a dedicated `state`
+  branch in GitHub Actions (no external database). If the program cannot read its state,
+  it stops before calling TwitterAPIs.com. It saves post IDs only after Gmail accepts
+  the email.
 - **Visible failures.** Each run sends a digest, a no-posts notice, or an error report. A
   failed run exits with code 1, so the GitHub Actions run fails.
-- **Tolerant parser.** The parser accepts many field names and timestamp formats from the
-  scraper. It counts the items that it removes and warns about format changes.
+- **Tolerant parser.** The parser accepts many field names and timestamp formats. It
+  counts the items that it removes and warns about format changes.
 - **Top picks.** The email shows the best three posts of each author in full and lists the
   other posts on one line each. An optional Gemini step ranks posts by your interests.
 - **Tests.** No-network unit tests run in GitHub Actions on Python 3.11 and 3.14.
@@ -37,12 +41,13 @@ The program is a single Python script: `digest.py`. This single-file layout is f
 
 The program operates locally and in GitHub Actions. The GitHub Actions workflow does not
 have a time schedule. To start it at fixed times, see [Run on a timer](#run-on-a-timer).
-You can also start the workflow manually or send a `repository_dispatch` event.
+You can also start the workflow manually.
 
 Each release has a version tag. A private repository can run a release of this code with
 its own handle list. See [Keep your handle list private](#keep-your-handle-list-private).
 
-The Apify actor charges for its results. Use an existing dataset when you test changes.
+TwitterAPIs.com charges $0.0008 for each timeline page read. Use `--save-raw` and
+`--input-file` when you test changes.
 
 ## Quick start
 
@@ -56,16 +61,16 @@ You must have these items:
 - [Git](https://git-scm.com/downloads)
 - [uv](https://docs.astral.sh/uv/). When necessary, uv installs Python 3.11 or a later
   version automatically.
-- An [Apify](https://apify.com/) account
+- A [TwitterAPIs.com](https://www.twitterapis.com/) account (pay-as-you-go; new accounts
+  start with $0.50 of free credit, no card required)
 - A Gmail account
 
-The job uses a paid Apify actor:
-[xquik/x-tweet-scraper](https://apify.com/xquik/x-tweet-scraper).
-The actor charges for each post that it returns. A run with no results costs no result
-charge. Apify also charges for platform usage. On 2026-11-23, the actor page showed a
-price of $0.15 for each 1,000 posts on all Apify plans, and an API-started run on the
-Apify free plan returned posts. Examine the actor page for the current price and limits.
-The [item budget](#item-budget) sets the maximum number of posts for each run.
+The job reads each monitored account's timeline through `GET /twitter/user/tweets` on
+[TwitterAPIs.com](https://www.twitterapis.com/). On 2026-12-26, each page read cost
+$0.0008 (about 20 tweets per page) and the `/account/me` credit balance lookup was free.
+For most accounts on an 8-hour schedule, one call per handle covers the window. Examine
+the TwitterAPIs.com pricing page for current prices. The [page budget](#page-budget) sets
+the maximum number of pages per handle for each run.
 
 ### Step 1: Install uv
 
@@ -92,20 +97,17 @@ cd X-Digest
 uv run digest.py --help
 ```
 
-The last command shows the help text. It does not start the actor or send an email. On
-the first run, uv downloads Python and the dependencies.
+The last command shows the help text. It does not call TwitterAPIs.com or send an email.
+On the first run, uv downloads Python and the dependencies.
 
 Run all the commands in this document from the `X-Digest` folder. The program reads
-`handles.txt` from the current folder.
+`handles.txt` and local `state.json` from the current folder.
 
-### Step 3: Get an Apify API token
+### Step 3: Get a TwitterAPIs.com API key
 
-1. Sign in to [Apify Console](https://console.apify.com/).
-2. Go to the [API & Integrations](https://console.apify.com/settings/integrations) page.
-3. Copy your personal API token.
-
-You do not have to make a store or start the actor in Apify Console. The program makes
-the key-value store `x-digest-state` on the first run, and it starts the actor itself.
+1. Sign up or sign in at [TwitterAPIs.com](https://www.twitterapis.com/).
+2. Open the [Dashboard](https://www.twitterapis.com/dashboard).
+3. Copy your API key (`TWITTERAPIS_KEY`).
 
 ### Step 4: Make a Gmail app password
 
@@ -127,7 +129,7 @@ accounts, accounts with Advanced Protection, and accounts that use only security
 Make a file named `.env` in the `X-Digest` folder. Put your values in these lines:
 
 ```dotenv
-APIFY_TOKEN=your_apify_token
+TWITTERAPIS_KEY=your_twitterapis_key
 GMAIL_USER=you@gmail.com
 GMAIL_APP_PASS=your16characterapppassword
 RECIPIENT_EMAIL=recipient@example.com
@@ -138,8 +140,8 @@ RECIPIENT_EMAIL=recipient@example.com
 - `RECIPIENT_EMAIL` is the address that gets the digest. It can be the same address as
   `GMAIL_USER`.
 
-Git ignores `.env`. Do not commit this file. For the optional settings, for example the
-time zone, see [Environment variables](#environment-variables).
+Git ignores `.env` and `state.json`. Do not commit `.env`. For the optional settings, for
+example the time zone, see [Environment variables](#environment-variables).
 
 ### Step 6: Select the X accounts
 
@@ -152,9 +154,9 @@ one handle on each line. For the full format, see [Handle file](#handle-file).
 uv run --env-file .env digest.py
 ```
 
-This command starts a paid actor run. It waits for the actor (a maximum of 11 minutes),
-and then it sends one email to `RECIPIENT_EMAIL`. The first run scans the previous 24
-hours, and the email shows a first-run notice.
+This command calls TwitterAPIs.com for each handle and sends one email to
+`RECIPIENT_EMAIL`. The first run scans the previous 24 hours, saves `state.json` in the
+current folder, and adds a first-run notice to the email.
 
 The subject shows the result, for example:
 
@@ -168,60 +170,51 @@ Run the same command again to get the posts since the previous run. To run the j
 automatically, use [GitHub Actions](#github-actions), or start the command from a
 scheduler on your computer, for example cron or Windows Task Scheduler.
 
-**NOTE:** All runs that use the same Apify account share one state store. Thus a local
-run moves the scan window forward for the next GitHub Actions run, and the reverse. A
-post that one run sent does not appear in a later run.
-
 ## Safe test run
 
-Use an existing dataset to prevent a new actor charge:
+Save the raw response of one run to a file, and then replay that file without calling
+TwitterAPIs.com again:
 
-```powershell
-uv run --env-file .env digest.py --dataset-id DATASET_ID
+```bash
+uv run --env-file .env digest.py --save-raw raw.json
+uv run --env-file .env digest.py --input-file raw.json
 ```
 
-Replace `DATASET_ID` with the ID of a completed Apify dataset. The output of each run
-shows the dataset ID in this line: `Fetching dataset items from ID: DATASET_ID`. The
-**Storage** page in Apify Console also shows your datasets.
-
-The program still sends an email. It also reads the shared state store and can add new
-post IDs to it. A replay run does not apply a time filter and does not move the scan
-window forward. Duplicate protection still applies, so an old dataset can produce a
-`No New Posts` email.
+The replay command still sends an email. It reads the state store and can add new post
+IDs to it. A replay run does not apply a time filter and does not move the scan window
+forward. Duplicate protection still applies, so an old file can produce a `No New Posts`
+email.
 
 Add `--window-date` to limit a replay to one UTC day:
 
-```powershell
-uv run --env-file .env digest.py --dataset-id DATASET_ID --window-date 2026-09-19
+```bash
+uv run --env-file .env digest.py --input-file raw.json --window-date 2026-09-19
 ```
 
 ## How the program operates
 
 The program does these steps:
 
-1. It validates the four required environment variables.
-2. It opens the Apify key-value store named `x-digest-state`.
-3. It reads the IDs of posts that it sent before.
-4. It reads the scan metadata of the previous run.
-5. It calculates the scan window.
-6. It reads the monitored handles and calculates the item budget.
-7. It starts the Apify actor, or it uses the dataset from `--dataset-id`.
-8. It reads all items from the dataset.
-9. It removes invalid, unrelated, out-of-window, and duplicate items.
-10. It reads the monthly Apify usage.
-11. It creates a plain-text email part and an HTML email part.
-12. It sends the email through Gmail SMTP.
-13. It saves the new post IDs and the new scan metadata after Gmail accepts the email.
+1. It validates the required environment variables.
+2. It opens the state store (local `state.json` or the GitHub `state` branch).
+3. It reads the saved post IDs and the scan metadata of the previous run.
+4. It calculates the scan window.
+5. It reads the monitored handles and calculates the per-handle page cap.
+6. It fetches each handle's public timeline from TwitterAPIs.com (`GET /twitter/user/tweets`),
+   or reads `--input-file`.
+7. It removes retweets, replies, invalid, unrelated, out-of-window, emoji-only, keyword-excluded,
+   and duplicate items.
+8. Optional: it scores posts with Gemini against `interests.txt`.
+9. It reads the remaining TwitterAPIs.com credit balance from `GET /account/me` (free).
+10. It creates a plain-text email part and an HTML email part.
+11. It sends the email through Gmail SMTP.
+12. It saves the updated post IDs and scan metadata after Gmail accepts the email.
 
-The program uses this actor:
-
-```text
-xquik/x-tweet-scraper
-```
-
-The actor runs synchronously with its default build and memory. The actor run stops after
-600 seconds. The program waits a maximum of 660 seconds for the actor. The actor removes
-reposts before it charges for them, so reposts do not use the item budget.
+Each `/twitter/user/tweets` request has a 30-second timeout and retries up to three times
+on HTTP 429, HTTP 5xx, or network errors, honoring `Retry-After`. HTTP 401 (invalid key)
+and HTTP 402 (out of credits) stop immediately without retries. Pagination for a handle
+stops as soon as a timeline page crosses `window_start` (ignoring index 0 on page 1 when
+other dated items exist, so an older pinned tweet does not stop pagination early).
 
 ## Scan window
 
@@ -231,11 +224,10 @@ The scan window uses UTC. The window has three modes.
 
 A run without command options uses the sliding mode. The window starts at the end of the
 previous scan window, minus a 10-minute overlap. The window ends at the start time of the
-current run. The overlap covers the X search index delay at the window boundary.
-Duplicate protection removes the posts that the overlap collects again.
+current run. Duplicate protection removes the posts that the overlap collects again.
 
 Run the job at any interval. Each run covers the time since the previous run. A run every
-6 hours covers 6 hours. A missed run does not lose posts: the next run covers the full
+8 hours covers 8 hours. A missed run does not lose posts: the next run covers the full
 gap.
 
 When the state store has no scan metadata, the run is a first run. A first run scans the
@@ -244,8 +236,11 @@ previous 24 hours and adds a notice to the email.
 The window moves forward only after a clean run. A clean run sent the email and had no
 collection error. A run with zero new posts is a clean run and moves the window forward.
 A failed run does not move the window, and the next run scans the same interval again.
-A run where the actor skipped some accounts also does not move the window. The email
-contains the posts that arrived, and the next run scans the interval again.
+A run where transient errors prevented reading one or more accounts also does not move
+the window: the email contains the posts that arrived, and the next run scans the
+interval again. A permanent per-account error (HTTP 400, 403, or 404, such as a protected
+or renamed account) adds a yellow warning without blocking the window for the other
+accounts.
 
 ### Pinned mode
 
@@ -259,47 +254,32 @@ A pinned run does not move the scan window forward.
 
 ### Replay mode
 
-The `--dataset-id` option without `--window-date` applies no time filter. Duplicate
+The `--input-file` option without `--window-date` applies no time filter. Duplicate
 protection and the author filter still apply. A replay run does not move the scan window
 forward.
 
-### Search query bounds
-
-The program adds Unix epoch bounds to each X search query:
-
-```text
-since_time:1789836236 until_time:1789922636
-```
-
-These bounds are precise to the second. A short window does not collect posts from
-earlier in the same day again. This precision prevents repeated charges for the same
-posts on the pay-per-result actor.
-
-The program also applies the same bounds after it reads the dataset. This second check
-prevents an actor result outside the window from entering the email.
-
 The scan window does not use `DISPLAY_TZ`.
 
-## Item budget
+## Page budget
 
-The program calculates a maximum item count for each scrape:
+The program calculates a maximum number of timeline pages per handle for each run:
 
 ```text
-maxItems = max(75, ceil(10 * handles * window_hours / 24))
+max_pages = max(3, min(ceil(3 * window_hours / 24), 9))
 ```
 
-The budget has an upper limit of three days of items (`30 * handles`). A long gap between
-runs cannot make the cost ceiling too large. The 75-item minimum still applies when it is
-above that limit. When a scrape returns the full budget, the email shows a yellow
-truncation warning.
+Normal accounts stop on page 1 as soon as a post is older than the window start. The cap
+bounds worst-case cost for very active accounts or long outage gaps (a maximum of 9 pages
+per handle, about 180 timeline items). When a handle hits the page cap while still inside
+the window, the email shows a yellow warning naming that handle.
 
-Example budgets for 24 handles:
+Example caps per handle:
 
-| Window | Budget |
+| Window | Max pages per handle |
 | --- | --- |
-| 6 hours | 75 (minimum) |
-| 24 hours | 240 |
-| 10 days | 720 (three-day limit) |
+| 8 hours | 3 (minimum) |
+| 24 hours | 3 |
+| 10 days | 9 (three-day limit) |
 
 ## Display time
 
@@ -316,18 +296,20 @@ The program sends an item only when all these conditions are true:
 
 - The item has a post ID.
 - The ID is not in the state store.
+- The item is not a retweet (`is_retweet`) or a reply (`is_reply`).
 - The author is in `handles.txt`.
 - The text has none of the excluded keywords for that author (see [Handle file](#handle-file)).
+- The text is not only emoji.
 - The timestamp is valid.
 - The timestamp is in the scan window. (Replay mode does not apply this condition.)
 
 The program counts the removed items by reason. Removals for an unknown author or an
 invalid timestamp add a yellow warning to the email. These removals usually show a change
-in the actor result format.
+in the API response format.
 
-The actor result format is not stable. The program accepts multiple field names for the
-post ID, author, text, URL, links, and timestamp. It accepts ISO 8601 timestamps, Unix
-timestamps in seconds or milliseconds, and the legacy X timestamp format.
+The program accepts multiple field names for the post ID, author, text, URL, links,
+likes, views, quoted post, and timestamp. It accepts ISO 8601 timestamps, Unix timestamps
+in seconds or milliseconds, and the legacy X timestamp format.
 
 ## Handle file
 
@@ -356,9 +338,7 @@ The program does these actions:
 - It ignores lines that start with `#`.
 - It stops with an error if the file does not exist or has no handles.
 
-The program puts a maximum of eight handles in one search term. It creates more search
-terms when the file has more than eight handles. The item budget applies to all search
-terms together.
+The program reads each handle's timeline separately with `GET /twitter/user/tweets`.
 
 ## Top picks
 
@@ -367,9 +347,8 @@ in `digest.py`). The other posts go to a `More posts` list at the end of the ema
 one line of text and a link for each post. The program does not remove a post at this
 step.
 
-The program puts the posts of each author in sequence by likes per view. It does not use
-the raw number of likes, because the program gets each post only one time, and an older
-post has more time to get likes.
+The program puts the posts of each author in sequence by likes per view when view counts
+are present, or by likes when a timeline page omits view counts.
 
 A quote post with less than 80 characters of its own text (`SHORT_QUOTE_CHARS`) always
 goes to the list. A quote post in full shows the text of the quoted post below its own
@@ -382,7 +361,8 @@ picks. The program sends the posts to `gemini-3.5-flash-lite` in groups of 10. T
 gives each post a score from 1 (not related) to 5 (directly related) against the interests
 file. The program then does these actions:
 
-- It puts the posts of each author in sequence by score, and then by likes per view.
+- It puts the posts of each author in sequence by score, and then by likes per view (or
+  likes when view counts are absent).
 - It puts a post with a score less than 3 (`MIN_RELEVANCE`) in the list, not in full.
 - It sends a second request for one post when the model does not score it.
 - It does not send short quote posts, because they always go to the list.
@@ -411,53 +391,66 @@ Google AI Studio.
 
 | Variable | Required | Default | Purpose |
 | --- | --- | --- | --- |
-| `APIFY_TOKEN` | Yes | None | Authenticates with Apify. |
+| `TWITTERAPIS_KEY` | Yes (except `--input-file`) | None | Authenticates with TwitterAPIs.com. |
 | `GMAIL_USER` | Yes | None | Sets the Gmail account and the email sender. |
 | `GMAIL_APP_PASS` | Yes | None | Authenticates with Gmail SMTP. |
 | `RECIPIENT_EMAIL` | Yes | None | Sets the email recipient. |
 | `HANDLES_FILE` | No | `handles.txt` | Sets the path of the handle file. |
 | `TEMPLATE_PATH` | No | `template.html` in the folder of `digest.py` | Sets the path of the Jinja2 HTML template. |
 | `DISPLAY_TZ` | No | `America/New_York` | Sets the time zone for email dates and times. |
+| `STATE_FILE` | No | `state.json` | Sets the local state file path, or the file path on the GitHub state branch. |
+| `STATE_GITHUB_REPO` | No | None | GitHub `owner/repo` used to store state on a branch instead of a local file. |
+| `STATE_GITHUB_BRANCH` | No | `state` | Branch name used when `STATE_GITHUB_REPO` is set. |
+| `STATE_GITHUB_TOKEN` | When `STATE_GITHUB_REPO` is set | None | GitHub token with `contents: write` access for the state branch. |
 | `GEMINI_API_KEY` | No | None | Turns on relevance ranking (see [Top picks](#top-picks)). |
 | `INTERESTS_FILE` | No | `interests.txt` | Sets the path of the interests file for relevance ranking. |
 
 `digest.py` reads the process environment. It does not load `.env` directly. Use
 `uv run --env-file .env` for a local run. GitHub Actions supplies the required values
-from repository secrets.
+from repository secrets and the built-in `github.token`.
 
-Do not commit `.env`. Do not put an API token or a Gmail app password in a tracked file.
+Do not commit `.env`. Do not put an API key or a Gmail app password in a tracked file.
 
 ## Command reference
 
 ### Show help
 
-```powershell
+```bash
 uv run digest.py --help
 ```
 
-This command does not start the actor or send an email.
+This command does not call TwitterAPIs.com or send an email.
 
 ### Start a full run
 
-```powershell
+```bash
 uv run --env-file .env digest.py
 ```
 
-This command starts the paid actor, scans the sliding window, and sends an email.
+This command reads each handle from TwitterAPIs.com, scans the sliding window, and sends
+an email.
 
-### Use an existing dataset
+### Save raw tweets for replay
 
-```powershell
-uv run --env-file .env digest.py --dataset-id DATASET_ID
+```bash
+uv run --env-file .env digest.py --save-raw raw.json
 ```
 
-This command does not start the actor. It applies no time filter. It sends an email and
-can add post IDs to the state store. It does not move the scan window.
+This command runs normally and saves the fetched tweet items to `raw.json`.
 
-### Use an existing dataset with one UTC day
+### Replay a saved file
 
-```powershell
-uv run --env-file .env digest.py --dataset-id DATASET_ID --window-date 2026-09-19
+```bash
+uv run --env-file .env digest.py --input-file raw.json
+```
+
+This command does not call TwitterAPIs.com for tweets. It applies no time filter. It sends
+an email and can add post IDs to the state store. It does not move the scan window.
+
+### Replay a saved file with one UTC day
+
+```bash
+uv run --env-file .env digest.py --input-file raw.json --window-date 2026-09-19
 ```
 
 This command limits the replay to posts from the given UTC day.
@@ -468,7 +461,7 @@ The program sends an email on each normal run. It sends one of these results:
 
 - A digest with new posts
 - A `No New Posts` notice
-- A `Scraper Returned Nothing` notice, when the actor returns zero items
+- A `Scraper Returned Nothing` notice, when TwitterAPIs.com returns zero items across all handles
 - A scraper error report
 
 The email contains these parts:
@@ -481,7 +474,7 @@ The email contains these parts:
 | Grey no-post notice | There are no new posts and no scraper error |
 | Author sections with the top picks | There are new posts |
 | `More posts` list | Some posts are not top picks |
-| Apify usage bar | Apify usage data is available |
+| TwitterAPIs credit balance bar | TwitterAPIs balance data is available |
 
 The header shows the job start time, the job completion time, and a `Posts scanned` line
 with the scanned interval and its length. Example:
@@ -492,14 +485,15 @@ Posts scanned: Sep 20, 6:00 AM - 12:00 PM EDT (6.0 h)
 
 The yellow warning banner can contain these entries:
 
-- The scrape returned the full item budget. Posts can be missing.
-- The scrape returned zero items. The scan window did not move forward.
-- The scraper could not read every account. Posts can be missing. The scan window did
-  not move forward.
+- One or more handles reached the page cap. Older posts in the window can be missing.
+- One or more handles were skipped because of HTTP 400, 403, or 404 (protected, renamed,
+  or suspended account).
+- The scrape returned zero items across all accounts. The scan window did not move forward.
+- The scraper could not read every account because of transient errors. Posts can be
+  missing. The scan window did not move forward.
 - Items were removed for an unknown author or an invalid timestamp.
-- Posts had no view count, so the top picks can be wrong.
 - Relevance scores are missing for some posts.
-- The Apify usage data is not available.
+- The TwitterAPIs balance is below $0.25 or is not available.
 - The run was a first run with a 24-hour window.
 
 The program puts the top picks from one author in one section (see
@@ -507,13 +501,13 @@ The program puts the top picks from one author in one section (see
 sequence of author sections on each run. The `More posts` list is in sequence by author,
 and then by time.
 
-The usage bar has these colors:
+The credit balance bar has these colors:
 
-| Color | Monthly usage |
+| Color | Remaining balance |
 | --- | --- |
-| Blue | Less than 70 percent of the limit |
-| Orange | From 70 percent to less than 90 percent of the limit |
-| Red | 90 percent of the limit or more |
+| Blue | $1.00 or more |
+| Orange | From $0.25 to less than $1.00 |
+| Red | Less than $0.25 (also adds a yellow low-balance warning) |
 
 The subject shows the scanned interval in the display time zone:
 
@@ -539,18 +533,18 @@ an invalid app password.
 
 ## State and duplicate posts
 
-The program stores its state in Apify. It uses these values:
+The program stores its state as one JSON file (`state.json`). Locally, the file lives in
+the working folder. In GitHub Actions, `digest.py` reads and writes `state.json` on an
+orphan `state` branch in the repository through the GitHub REST API, so `main` stays
+clean.
 
-| Item | Value |
+| Key | Value |
 | --- | --- |
-| Key-value store | `x-digest-state` |
-| Record key 1 | `seen_post_ids` |
-| Record value 1 | A list of post IDs, maximum 1000 |
-| Record key 2 | `run_metadata` |
-| Record value 2 | The last window and job times, ISO 8601 UTC |
+| `seen_post_ids` | A list of post IDs, maximum 1000 |
+| `run_metadata` | The last window and job times, ISO 8601 UTC |
 
-The `run_metadata` record has these keys: `window_start`, `window_end`,
-`job_started_at`, and `job_completed_at`.
+The `run_metadata` object has these keys: `window_start`, `window_end`, `job_started_at`,
+and `job_completed_at`.
 
 The ID list keeps insertion order. When the list has more than 1000 IDs, the program
 removes the oldest IDs.
@@ -558,28 +552,28 @@ removes the oldest IDs.
 The program saves new IDs only after Gmail accepts an email that has new posts. A failed
 email does not use the IDs. The program saves new scan metadata after each clean sliding
 run, including a run with zero new posts. It does not save new scan metadata when the
-scrape returns zero items, because a broken actor build looks the same as a quiet window.
-The next run scans that interval again.
+scrape fails, is partial, or returns zero raw items across all accounts. The next run
+scans that interval again.
 
-A missing record is a fresh start. A read failure from the Apify API is different: the
-program stops before the scrape, sends an error email, and exits with code 1. This rule
-prevents duplicate posts and prevents loss of the saved state.
+A missing state file or `state` branch is a fresh start. A read failure from disk or the
+GitHub API is different: the program stops before calling TwitterAPIs.com, sends an error
+email, and exits with code 1. This rule prevents duplicate posts and prevents loss of the
+saved state.
 
 If a state save fails after a sent email, the program writes an error and exits with
 code 1. The next run can send some posts again or scan the same window again. Duplicates
 are the accepted result; lost posts are not.
 
-To send an interval again, delete or edit the `run_metadata` record in the Apify
-console. Also delete the `seen_post_ids` record when the posts of that interval must
-appear again.
+To send an interval again, edit or delete `state.json` (locally, or on the `state` branch
+in GitHub).
 
 ## Errors and exit codes
 
-The program catches an error in handle loading, actor execution, dataset loading, or post
-parsing. It then sends an email with a red error banner.
+The program catches an error in handle loading, TwitterAPIs.com fetching, file loading, or
+post parsing. It then sends an email with a red error banner.
 
-The program treats an Apify usage error as a warning. It sends the email without the
-usage bar and adds a yellow warning entry.
+The program treats a TwitterAPIs `/account/me` balance error as a warning. It sends the
+email without the credit bar and adds a yellow warning entry.
 
 | Condition | Exit code |
 | --- | --- |
@@ -610,7 +604,7 @@ need your computer.
 4. Go to **Settings > Secrets and variables > Actions**. Select **New repository
    secret**. Add these secrets, with the values from steps 3 to 5 of the
    [Quick start](#quick-start):
-   - `APIFY_TOKEN`
+   - `TWITTERAPIS_KEY`
    - `GMAIL_USER`
    - `GMAIL_APP_PASS`
    - `RECIPIENT_EMAIL`
@@ -620,7 +614,7 @@ need your computer.
 
    ```yaml
            env:
-             APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
+             TWITTERAPIS_KEY: ${{ secrets.TWITTERAPIS_KEY }}
              # ... the other secrets ...
              DISPLAY_TZ: Europe/London
    ```
@@ -629,11 +623,10 @@ need your computer.
 
 1. Go to the **Actions** tab. Select **Send Daily X Digest** in the left column.
 2. Select **Run workflow**.
-3. Optional: type a dataset ID. With an ID, the run uses that dataset and does not start
-   the actor (see [Safe test run](#safe-test-run)).
+3. Optional: type a UTC day (`YYYY-MM-DD`) in `window_date` to scan one specific day.
 4. Select the green **Run workflow** button.
 
-Without a dataset ID, the workflow starts a paid actor run with the sliding window.
+Without a `window_date`, the workflow runs with the sliding window.
 
 ### Run on a timer
 
@@ -668,31 +661,15 @@ schedules: a scheduled run can start late when GitHub Actions has a high load, a
 disables scheduled workflows in a public repository after 60 days with no repository
 activity. A late run does not lose posts, because the sliding window covers the full gap.
 
-### Start a run from a different system
-
-The workflow also starts on a `repository_dispatch` event with the type
-`apify-digest-ready`. Send the event with this request:
-
-```bash
-curl -X POST \
-  -H "Accept: application/vnd.github+json" \
-  -H "Authorization: Bearer YOUR_TOKEN" \
-  https://api.github.com/repos/OWNER/REPO/dispatches \
-  -d '{"event_type":"apify-digest-ready","client_payload":{"dataset_id":"DATASET_ID"}}'
-```
-
-With a `dataset_id`, the run uses that dataset. Without it, the run starts a paid actor
-run. The token needs the repository permission **Contents: Read and write**.
-
 ### Workflow protections
 
 The workflow has these protections:
 
-- A concurrency group. A new run waits for the active run. Two runs cannot use the state
-  store at the same time.
+- A concurrency group. A new run waits for the active run. Two runs cannot write to the
+  `state` branch at the same time.
 - A 20-minute job timeout.
-- The dataset ID goes to the script through the `DATASET_ID` environment variable. The
-  workflow does not put the value in the shell command text.
+- Workflow inputs go to the script through environment variables. The workflow does not
+  put input values in the shell command text.
 
 ## Keep your handle list private
 
@@ -700,13 +677,15 @@ If you fork this public repository, your `handles.txt` is public too. To keep th
 private, use two repositories:
 
 - This public repository has the code.
-- A private repository has your `handles.txt`, the workflow file, and the secrets.
+- A private repository has your `handles.txt`, the workflow file, the `state` branch, and
+  the secrets.
 
 The workflow in the private repository calls the reusable workflow
 `.github/workflows/private-digest.yml` in this repository. That workflow checks out the
 private repository, gets the latest release of the code from this repository into `app/`,
 and runs it. The program reads `handles.txt` from the root of the private repository. It
-reads `template.html` from the folder of `digest.py`.
+reads `template.html` from the folder of `digest.py`. It stores `state.json` on the
+private repository's `state` branch.
 
 1. Make a private repository. Put your `handles.txt` in its root folder.
 2. In the private repository, make the file `.github/workflows/digest.yml` with this
@@ -719,7 +698,7 @@ reads `template.html` from the folder of `digest.py`.
      workflow_dispatch:
        inputs:
          dataset_id:
-           description: 'Optional Apify Dataset ID to process'
+           description: 'Legacy input kept for scheduler compatibility'
            required: false
            default: ''
          window_date:
@@ -727,10 +706,13 @@ reads `template.html` from the folder of `digest.py`.
            required: false
            default: ''
 
-   # Overlapping runs race the shared Apify state store; queue instead.
+   # Overlapping runs race the shared state branch; queue instead.
    concurrency:
      group: x-digest
      cancel-in-progress: false
+
+   permissions:
+     contents: write
 
    jobs:
      digest:
@@ -739,7 +721,7 @@ reads `template.html` from the folder of `digest.py`.
          dataset_id: ${{ inputs.dataset_id }}
          window_date: ${{ inputs.window_date }}
        secrets:
-         APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
+         TWITTERAPIS_KEY: ${{ secrets.TWITTERAPIS_KEY }}
          GMAIL_USER: ${{ secrets.GMAIL_USER }}
          GMAIL_APP_PASS: ${{ secrets.GMAIL_APP_PASS }}
          RECIPIENT_EMAIL: ${{ secrets.RECIPIENT_EMAIL }}
@@ -759,12 +741,12 @@ The private digest runs the latest release, so a new release goes live at its ne
 code change on the `main` branch of this repository does not change the private digest
 until it is released. A change to `private-digest.yml` on `main` does change it at the
 next run, without waiting for the tests. To go back to an older release, add
-`ref: v1.0.6` (the tag you want) under `with:` in the private workflow.
+`ref: v1.5.3` (the tag you want) under `with:` in the private workflow.
 
 To run the job on your computer, clone both repositories into the same parent folder. Put
 your `.env` file in the private folder, and run the script from that folder:
 
-```powershell
+```bash
 uv run --project ../X-Digest --env-file .env ../X-Digest/digest.py
 ```
 
@@ -813,8 +795,8 @@ The automation needs these settings:
 
 ## Tests and verification
 
-The test suite uses the Python standard `unittest` module. The tests do not call Apify or
-Gmail.
+The test suite uses the Python standard `unittest` module. The tests do not call
+TwitterAPIs.com, GitHub, Gemini, or Gmail.
 
 The **Tests** workflow (`.github/workflows/tests.yml`) runs the tests and the lock check
 on each push to `main` and on each pull request. It uses Python 3.11 and 3.14. It needs no
@@ -824,45 +806,48 @@ but the version in `pyproject.toml` is still that tag's version.
 
 Run the tests from the repository root:
 
-```powershell
+```bash
 uv run --locked python -m unittest discover -s tests -v
 ```
 
 The tests verify these functions:
 
 - Scan window calculation: normal, first run, and future metadata
-- Run metadata storage and validation
-- Search query epoch bounds
-- Item budget scaling and limits
+- Local file and GitHub branch state store read, write, bootstrap, and failure handling
+- Per-handle page budget scaling and limits
+- TwitterAPIs.com timeline pagination, pinned-tweet handling, retry/backoff, and error
+  handling (401, 402, 429 with `top_up_url`, 404/403 per-handle skips, transient partial
+  runs)
+- TwitterAPIs.com `/account/me` credit balance footer and low-balance warnings
 - EST and EDT display
 - Window interval and subject formatting
-- Actor call with the actor's default build
 - Empty-scrape subject, warning, and scan-window hold
-- Partial-scrape detection, warning, and scan-window hold
+- Partial-scrape warning and scan-window hold
 - Long email-header date formatting
 - Eastern start and completion times
-- Source-style HTML layout
+- Source-style HTML layout and plain-text parity
 - Template lookup from another working directory
 - Millisecond timestamp parsing
-- Post filtering and removal counts
-- State order, pruning, and read-failure behavior
+- Post filtering (retweets, replies, quotes, keywords, emoji-only) and removal counts
+- Top-picks ranking with view counts and fallback to likes when view counts are missing
 - Empty handle file validation
 
 Run this lock check after a dependency change:
 
-```powershell
+```bash
 uv run --locked digest.py --help
 ```
 
-For an integration check, replay a known dataset. This check sends an email and can add
-post IDs to the state store:
+For an integration check, capture one run with `--save-raw` and replay it with
+`--input-file`:
 
-```powershell
-uv run --env-file .env digest.py --dataset-id DATASET_ID
+```bash
+uv run --env-file .env digest.py --save-raw raw.json
+uv run --env-file .env digest.py --input-file raw.json
 ```
 
 Inspect the subject, the scanned window, the post count, the author groups, the post
-times, the warning banners, and the usage bar in the received email.
+times, the warning banners, and the credit balance bar in the received email.
 
 The repository does not have a formatter, a linter, or a type checker.
 
@@ -879,7 +864,7 @@ The repository does not have a formatter, a linter, or a type checker.
 | `today_display` | String | The digest date in long format |
 | `scrape_error` | String or `None` | The collection error |
 | `warnings` | List of strings | The nonfatal warnings |
-| `usage` | Dictionary or `None` | The monthly Apify usage data |
+| `usage` | Dictionary or `None` | The TwitterAPIs.com credit balance data |
 | `started_str` | String or `None` | The display-zone job start time |
 | `completed_str` | String or `None` | The display-zone email build time |
 | `window_str` | String or `None` | The scanned interval with its length |
@@ -897,13 +882,15 @@ Each item in `posts` has these keys:
 | `time_str` | The display-zone timestamp |
 | `quoted` | `author`, `text`, and `snippet` of the quoted post, or `None` |
 | `short_quote` | `True` for a quote post with less than 80 characters of its own text |
-| `like_rate` | Likes per view at scrape time |
+| `has_views` | `True` when the post included a view count |
+| `likes` | Like count at fetch time |
+| `like_rate` | Likes per view at fetch time (when `has_views` is `True`) |
 | `snippet` | The text on one line, a maximum of 140 characters |
 | `relevance` | The model score from 1 to 5. Only scored posts have this key. |
 
 Each item in `author_groups` has `author`, `profile_url`, and `posts` keys.
 
-The `usage` dictionary has `used_usd`, `limit_usd`, `percent`, `bar_pct`, and
+The `usage` dictionary has `remaining_usd`, `used_usd`, `total_usd`, `bar_pct`, and
 `bar_color` keys.
 
 The function `build_plain_digest` makes the plain-text email part. When you change the
@@ -916,16 +903,15 @@ Jinja2 automatic escaping is active for the HTML template.
 `pyproject.toml` contains the runtime dependencies, and `uv.lock` locks their exact
 versions:
 
-- `apify-client>=1.8.0,<4`
 - `jinja2>=3.1.0`
 - `tzdata>=2024.1`
+
+TwitterAPIs.com, GitHub state API, and Gemini requests use the Python standard library
+(`urllib.request`), so no external HTTP or API SDK dependency is needed.
 
 To add a runtime dependency, run `uv add PACKAGE`. This command updates both files.
 `digest.py` stays a single file. It does not have inline script metadata. Releases up to
 v1.2.2 used inline metadata, and the private digest can still run them.
-
-The program supports apify-client versions 1.x through 3.x. The actor call and the field
-access adapt to the installed version.
 
 ## File reference
 
@@ -935,8 +921,10 @@ access adapt to the installed version.
 | `handles.txt` | Lists the monitored X handles. The file has an example list. |
 | `template.html` | Defines the HTML email. |
 | `interests.txt` | Lists your interests for relevance ranking. Optional, and not in this repository. |
+| `state.json` | Local state file (created on first local run; gitignored). |
 | `tests/test_digest.py` | Contains the no-network unit tests. |
 | `.github/workflows/digest.yml` | Runs the job in GitHub Actions. |
+| `.github/workflows/private-digest.yml` | Reusable workflow for a private handle repo. |
 | `.github/workflows/tests.yml` | Runs the tests in GitHub Actions. |
 | `.github/workflows/dependabot-auto-merge.yml` | Increases the version and merges Dependabot pull requests. |
 | `.github/workflows/dependabot-watch.yml` | Opens an issue for a stuck Dependabot pull request. |
@@ -955,31 +943,33 @@ access adapt to the installed version.
 | `Handles configuration file not found` | The handle file path is not correct. | Run the command from the folder that contains `handles.txt`, or set `HANDLES_FILE`. |
 | `Handles configuration file is empty` | The file has no active handles. | Add at least one handle that is not a comment. |
 | `Jinja2 template not found` | The template path is not correct. | Keep `template.html` in the folder of `digest.py`, or set `TEMPLATE_PATH`. |
-| `State store unavailable` in the email | The Apify API rejected a state read. | Check the Apify token and the Apify status. The next clean run scans the missed interval. |
-| `Apify actor completed without a default dataset ID` | The actor result has no dataset ID. | Examine the actor run in the Apify console. |
+| `State store unavailable` in the email | The local state file could not be read, or the GitHub REST API rejected the state read. | Check file permissions or `permissions: contents: write` in the workflow. The next clean run scans the missed interval. |
+| `TwitterAPIs authentication failed (HTTP 401)` | `TWITTERAPIS_KEY` is invalid, revoked, or rotated. | Copy your current key from `https://www.twitterapis.com/dashboard` and update `.env` or the GitHub secret. |
+| `TwitterAPIs out of credits (HTTP 402)` | Your TwitterAPIs.com credit balance is empty. | Top up at `https://www.twitterapis.com/dashboard/buy-credits`. The scan window holds until the next successful run. |
 | The subject contains `No New Posts` with a short interval. | The run started soon after the previous run. | No action is necessary. The window moved forward. |
-| The subject contains `Scraper Returned Nothing`. | The actor returned zero items. One empty run can be a quiet window; several in a row usually mean a broken actor build. | Examine the actor runs in the Apify console. The window holds, so the first run after a fix scans the missed interval. |
+| The subject contains `Scraper Returned Nothing`. | TwitterAPIs.com returned zero items across every monitored account. | Check the Actions log and TwitterAPIs.com status. The window holds until a run succeeds. |
 | `Gmail authentication failed` | Gmail rejected the user or app password. | Use the Gmail address and a valid app password. |
 | `Email attempt 1/3 failed` | An SMTP or network error occurred. | Wait for the automatic retry. |
-| The email has a red banner. | A collection step failed. | Read the banner and examine the actor or dataset. |
+| The email has a red banner. | A collection or state-load step failed. | Read the banner and check the workflow logs. |
 | The email has a yellow banner. | A warning occurred. | Read the warning entries. |
-| The email warns that the scraper could not read every account. | The actor skipped some accounts, usually because Xquik was busy (HTTP 503). The actor run still shows `SUCCEEDED`. | No action is necessary. The window holds, so the next run scans the interval again. If the warning repeats for a day, examine the actor runs in the Apify console. |
-| The email warns about the item budget. | The scrape returned the full budget. | Posts can be missing. Increase the run frequency, or accept the limit. |
-| The email warns about removed items. | The actor result format changed. | Examine the dataset items and update `parse_post_items`. |
-| The email warns that relevance scores are missing. | A Gemini request failed, for example at a rate limit. | Read the error in the warning. The posts without a score are ranked by likes per view. |
+| The email warns `Skipped @handle (HTTP 403/404)`. | One monitored account is protected, suspended, deleted, or renamed. | Remove or update that handle in `handles.txt`. Other accounts continue normally. |
+| The email warns that the scraper could not read every account. | Transient errors (HTTP 429/5xx or network) blocked one or more handles after retries. | No action is necessary. The window holds, so the next run scans the interval again. |
+| The email warns about the page cap. | One or more handles hit `max_pages` while still inside the scan window. | Older posts in that window can be missing. Increase run frequency or raise `MAX_PAGES_PER_HANDLE_PER_DAY`. |
+| The email warns about removed items. | The API response format changed. | Save a raw payload with `--save-raw` and update `parse_post_items`. |
+| The email warns that relevance scores are missing. | A Gemini request failed, for example at a rate limit. | Read the error in the warning. The posts without a score are ranked by likes per view (or likes). |
 | `Relevance ranking is off` in the email | `GEMINI_API_KEY` is set, but the interests file is missing or empty. | Add `interests.txt` to the working folder, or set `INTERESTS_FILE`. |
-| The log says `Ignored item outside the UTC digest window`. | The dataset contains a post outside the scan window. | No action is necessary for the overlap. Use `--window-date` for old datasets. |
+| The log says `Ignored item outside the UTC digest window`. | Timeline pages include older posts outside the scan window. | Normal behavior. Use `--window-date` for single-day replays. |
 | The displayed time is not correct. | `DISPLAY_TZ` is missing or not valid. | Use an IANA time zone name such as `America/New_York`. |
 
 ## Known limits
 
-- The item budget limits each run. The job can miss posts when the accounts publish more
-  than the budget. The email shows a warning when this occurs.
+- The per-handle page cap limits each run. The job can miss older posts in a window when
+  an account publishes more timeline items (including retweets) than the cap. The email
+  shows a warning when this occurs.
 - The job keeps only the newest 1000 sent IDs.
-- The actor result format can change.
-- A quiet window with no posts returns zero items, so its email says
-  `Scraper Returned Nothing` and the window holds until a run returns posts.
-- A post that enters the X search index more than 10 minutes late can fall outside all
-  scan windows. Increase `WINDOW_OVERLAP` in `digest.py` when this occurs.
+- The first page of `/twitter/user/tweets` can omit `view_count` on some reads; when that
+  happens for an author, top picks fall back from likes per view to raw likes (after
+  Gemini relevance when enabled).
+- The API response format can change.
 - The job sends to one `RECIPIENT_EMAIL` value.
 - The workflow does not have a schedule. See [Run on a timer](#run-on-a-timer).

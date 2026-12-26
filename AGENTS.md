@@ -2,11 +2,11 @@
 
 ## What this is
 
-A single-file cron-style job: scrape posts since the last run from the X accounts in
-`handles.txt` via an Apify actor, de-duplicate against remembered post IDs, render
-`template.html` with Jinja2, and email the digest over Gmail SMTP. The scan window slides
-automatically: each run covers the time since the previous one. The owner's runner fires
-every 8 hours.
+A single-file cron-style job: fetch posts since the last run from the X accounts in
+`handles.txt` via TwitterAPIs.com (`GET /twitter/user/tweets`), de-duplicate against
+remembered post IDs, render `template.html` with Jinja2, and email the digest over Gmail
+SMTP. The scan window slides automatically: each run covers the time since the previous
+one. The owner's runner fires every 8 hours.
 No web service, no linter config. The single-file layout is final — do not re-introduce a
 package structure.
 
@@ -14,16 +14,17 @@ This is the **public** code repo. `handles.txt` here is an example list. The own
 handle list and secrets live in a private repo whose workflow calls
 `.github/workflows/private-digest.yml@main` here. That reusable workflow checks this repo out
 into `app/` at the latest release tag and runs `uv run --project app app/digest.py` on
-Python 3.14 from the private repo's root (README "Keep your handle list private"). Never commit personal handles, email addresses,
-dataset IDs, or secrets here.
+Python 3.14 from the private repo's root (README "Keep your handle list private"). Never
+commit personal handles, email addresses, tokens, or secrets here.
 
 ## Commands
 
 ```bash
-uv run --env-file .env digest.py                 # local full run (scrapes = costs Apify credits)
-uv run --env-file .env digest.py --dataset-id ID # reuse an existing Apify dataset, no scrape
-uv run --env-file .env digest.py --dataset-id ID --window-date 2026-09-19  # replay, pin the UTC day
-uv run --locked python -m unittest discover -s tests  # run the test suite
+uv run --env-file .env digest.py                           # local full run (calls TwitterAPIs.com)
+uv run --env-file .env digest.py --save-raw raw.json       # full run + save raw JSON for replay
+uv run --env-file .env digest.py --input-file raw.json     # replay saved JSON, no API call
+uv run --env-file .env digest.py --input-file raw.json --window-date 2026-09-19  # replay, pin UTC day
+uv run --locked python -m unittest discover -s tests       # run the test suite
 ```
 
 - `--env-file .env` is required locally: `digest.py` reads `os.environ` only and has no
@@ -34,95 +35,110 @@ uv run --locked python -m unittest discover -s tests  # run the test suite
   had the header; `uv run --project app` still runs them, which keeps `ref:` rollback working.
 - Running `digest.py` from another directory needs `--project <repo dir>`, or uv won't
   find the dependencies.
-- Prefer `--dataset-id` for any iteration on parsing/rendering/email. Every scrape hits a
-  pay-per-result actor (`xquik/x-tweet-scraper`). It replaced
-  `kaitoeasyapi/twitter-x-data-tweet-scraper-pay-per-result-cheapest` on 2026-11-23, after
-  kaitoeasyapi blocked API runs from Apify free-plan accounts (it returned one `mock_tweet`
-  item with `id: -1` instead of posts). xquik runs on the free plan over the API.
-- `--dataset-id` **without** `--window-date` skips window filtering entirely (a replayed
-  dataset may cover any period); dedup and the author allowlist still apply. Pass
+- Prefer `--input-file` for any iteration on parsing/rendering/email. Live runs call
+  TwitterAPIs.com (`https://api.twitterapis.com/twitter/user/tweets`, pay-as-you-go at
+  $0.0008 per page) over stdlib `urllib.request` with no SDK dependency. It replaced Apify
+  (`xquik/x-tweet-scraper`) on 2026-12-26 after Xquik blocked Apify free-plan accounts.
+- `--input-file` **without** `--window-date` skips window filtering entirely (a replayed
+  file may cover any period); dedup and the author allowlist still apply. Pass
   `--window-date YYYY-MM-DD` to force filtering to one UTC day.
 
 ## Env vars
 
-`APIFY_TOKEN`, `GMAIL_USER`, `GMAIL_APP_PASS`, `RECIPIENT_EMAIL` (all required; validated up
-front). Optional: `HANDLES_FILE`, `TEMPLATE_PATH`, `DISPLAY_TZ` (IANA name, default
-`America/New_York`;
-bad names fall back to UTC). GitHub secret names match exactly. `GMAIL_APP_PASS` is a Gmail
-app password, not the account password. `HANDLES_FILE` resolves against the working
-directory (user config); `TEMPLATE_PATH` defaults to `template.html` beside `digest.py`
-(ships with the code). Keep that split: the private repo depends on it.
+`TWITTERAPIS_KEY` (required unless `--input-file` is passed), `GMAIL_USER`, `GMAIL_APP_PASS`,
+`RECIPIENT_EMAIL` (all required; validated up front). Optional: `HANDLES_FILE`,
+`TEMPLATE_PATH`, `DISPLAY_TZ` (IANA name, default `America/New_York`; bad names fall back to
+UTC), `STATE_FILE` (default `state.json`, working directory), `STATE_GITHUB_REPO`,
+`STATE_GITHUB_BRANCH` (default `state`), `STATE_GITHUB_TOKEN` (required when
+`STATE_GITHUB_REPO` is set). GitHub secret names match exactly. `GMAIL_APP_PASS` is a Gmail
+app password, not the account password. `HANDLES_FILE`, `INTERESTS_FILE`, and local
+`STATE_FILE` resolve against the working directory (user config); `TEMPLATE_PATH` defaults
+to `template.html` beside `digest.py` (ships with the code). Keep that split: the private
+repo depends on it.
 `GEMINI_API_KEY` (optional, never validated up front) turns on relevance ranking against
 `INTERESTS_FILE` (default `interests.txt`, working directory like `HANDLES_FILE`). The
 public repo ships no `interests.txt`: the owner's lives in the private repo.
 
 ## State and de-duplication
 
-All state lives in a **named Apify key-value store**, not in the repo: store
-`x-digest-state`, keys `seen_post_ids` and `run_metadata` (`digest.py`). Consequences:
+State is a single JSON object with keys `seen_post_ids` and `run_metadata`:
+
+- **Locally**, `LocalFileStateStore` reads and atomically writes `STATE_FILE` (`state.json`,
+  gitignored).
+- **In GitHub Actions** (when `STATE_GITHUB_REPO` and `STATE_GITHUB_TOKEN` are set),
+  `GitHubStateStore` reads and writes `state.json` on an orphan `state` branch in the caller
+  repository via the GitHub REST API using `github.token` (`permissions: contents: write`).
+  Keeping state on a dedicated orphan branch avoids commit noise on `main` and never
+  triggers `tests.yml` or `release.yml`.
+
+Consequences:
 
 - `run_metadata` holds the last successful run's `window_start`/`window_end` and
   `job_started_at`/`job_completed_at` (ISO-8601 UTC). Each sliding run scans from the stored
-  `window_end` minus a 10-minute overlap (`WINDOW_OVERLAP`, absorbed by dedup — it covers X
-  search indexing lag at the boundary) up to its own start time (`resolve_scan_window`).
+  `window_end` minus a 10-minute overlap (`WINDOW_OVERLAP`, absorbed by dedup — it covers
+  timeline/indexing lag at the boundary) up to its own start time (`resolve_scan_window`).
   Missing/malformed metadata = first run = a 24-hour lookback (`FIRST_RUN_LOOKBACK`).
 - The metadata advances on **every clean sliding run, including zero-post runs** — otherwise
   the same interval would be re-scanned forever. It does **not** advance on scrape errors,
-  failed sends, replay/pinned runs (`--dataset-id`/`--window-date`), or a scrape that
+  failed sends, replay/pinned runs (`--input-file`/`--window-date`), or a scrape that
   returned **zero raw items** (`scrape_empty`), so that interval is automatically re-scanned
-  by the next run. Zero raw items is how a broken actor build looks: it reports SUCCEEDED
-  with an empty dataset (v1.0.2 sent "No New Posts" for 9 days this way). xquik also
-  returns zero items for a genuinely quiet window (no placeholder row), so a quiet window
-  holds too and the next run rescans it. Such runs get a
-  `Scraper Returned Nothing` subject and a warning but still exit 0.
-- It also does not advance on a **partial** scrape (`scrape_partial`): the actor's
-  `run-report` record (in the run's default key-value store) has `outcome: "partial"` when
-  some accounts went unread, usually Xquik answering HTTP 503 "busy". The actor still
-  reports SUCCEEDED. `unread_accounts_message` reads the record. The posts that did arrive
-  are sent and marked seen, a warning quotes the actor's status message, and the next run
-  rescans the interval. A protected account alone reports `"complete"`. Before v1.5.1, a
-  1-post partial run on 2026-12-18 advanced the window and skipped 16 hours of posts.
+  by the next run. Because `/twitter/user/tweets` returns recent history even on quiet
+  windows, zero raw items across all handles indicates an upstream problem; such runs get a
+  `Scraper Returned Nothing` subject and a warning, hold the window, and exit 0.
+- It also does not advance on a **partial** scrape (`scrape_partial`): if transient errors
+  (HTTP 429/5xx/network after retries) prevent reading one or more handles while others
+  succeed, the posts that arrived are sent and marked seen, a warning names the failed
+  handles, and the next run rescans the interval. Permanent per-handle errors (400/403/404,
+  such as a protected, renamed, or suspended account) emit a warning without blocking the
+  scan window. If every handle fails, the run raises a scrape error, sends a red error
+  banner, and exits 1.
 - Re-running after a successful send produces a "No New Posts" email covering a short window
-  — the second run is not a no-op bug. To force a resend of an interval, clear or edit the
-  `run_metadata` record (and if needed `seen_post_ids`) in the Apify console.
-- A **missing** record is a fresh start; an **API failure** while reading either record
-  raises `StateStoreError` and the run fails fast *before* the scrape: an error-banner email
-  goes out, exit 1, no Apify credits burned, and the stored state is never overwritten with a
-  partial list. Do not "fix" this back to silently returning `[]`.
+  — the second run is not a no-op bug. To force a resend of an interval, edit or delete
+  `state.json` (locally or on the `state` branch).
+- A **missing** file or branch is a fresh start (after `GitHubStateStore` verifies the
+  repository itself is reachable, since GitHub also returns 404 for inaccessible private
+  repos); an **API or I/O failure** raises `StateStoreError` and the run fails fast *before*
+  scraping: an error-banner email goes out, exit 1, no API credits burned, and stored state
+  is never overwritten with a partial list. Do not "fix" this back to silently returning `[]`.
 - Seen IDs are only persisted when `send_email` returned `True` **and** there was at least
-  one new post, so a failed send does not burn the IDs. If the send succeeded but a state
-  save failed, the run logs it and exits 1 (the next digest may repeat posts or re-scan the
-  window — that is the accepted trade-off, duplicates over losses).
+  one new post, so a failed send does not burn the IDs. Both `seen_post_ids` and
+  `run_metadata` are written together in one atomic save (`state_store.save`) only when at
+  least one changed. If the send succeeded but the state save failed, the run logs it and
+  exits 1 (duplicates over losses).
 - The ID list preserves insertion order and is pruned to the newest 1000 IDs.
 
 ## Scraping details worth knowing
 
-- Handles are batched 8-per-search-term into
-  `from:a OR from:b ... -filter:replies since_time:<epoch> until_time:<epoch>` — unix-epoch
-  operators, precise to the second. This is deliberate on a pay-per-result actor: date-only
-  `since:`/`until:` would re-fetch (and re-bill) the same day's posts on every run.
-- `maxItems` scales with handle count **and** window length:
-  `max(75, ceil(10 * handles * window_hours / 24))`, capped at 3 days' worth
-  (`max_items_budget`) so a long outage gap cannot explode the cost ceiling. When a scrape
-  we triggered returns a full cap of items, a yellow truncation warning is added to the
-  email. The cap is also the worst-case cost ceiling per run.
-- The actor call carries a 600 s platform-side run timeout and a 660 s client wait. The
-  timeout kwargs differ by client version (`timeout_secs`/`wait_secs` in 1.x/2.x,
-  `run_timeout`/`wait_duration` timedeltas in 3.x), so `trigger_apify_scrape` picks them by
-  inspecting the installed `call` signature — keep that when touching the call.
+- `fetch_twitterapis_posts` reads each handle directly via
+  `GET https://api.twitterapis.com/twitter/user/tweets?username=<handle>` (using the
+  `Authorization: Bearer <key>` header, never in the URL or logs). Direct profile timelines
+  avoid X search capacity sampling (`incomplete: true`) and search recall gaps.
+- Pagination stops per handle on any of: empty `tweets`, `has_more: false`, missing or
+  previously seen `next_cursor`, crossing `window_start`, or the per-handle page cap
+  (`max_pages_per_handle`, `max(3, min(ceil(3 * window_hours / 24), 9))`). On page 0,
+  index 0 is skipped during the `window_start` check when other dated tweets exist, so an
+  older pinned tweet never prematurely stops pagination.
+- Transient HTTP 429 (without `top_up_url`), 5xx, and network errors retry up to 3 times
+  honoring `Retry-After` / `retry_after_seconds` (clamped to 60 s). HTTP 401 (bad key),
+  HTTP 402 (out of credits), and HTTP 429 carrying `top_up_url` (TwitterAPIs's post-402
+  throttle) fail fast without retrying.
+- `/twitter/user/tweets` returns original posts, retweets, and replies; `parse_post_items`
+  drops retweets (`is_retweet`/`retweeted_tweet`) and replies
+  (`is_reply`/`in_reply_to_status_id`) client-side before author/window checks (stdout-only
+  `retweet` and `reply` stats).
 - `handles.txt` is one handle per line; leading `@` and `#` comment lines are stripped.
   An optional `handle: keyword, some phrase` suffix excludes that handle's posts whose text
   contains a keyword (whole word/phrase, case-insensitive). `load_handles` returns
   `(handles, excluded)`; keyword drops are a stdout-only `excluded_keyword` stat. Never put
-  the `:` suffix in a search term.
-- Actor items are shape-unstable, hence the chained `.get()` fallbacks for id/author/text/url.
-  Keep that defensive style when editing `parse_post_items`.
+  the `:` suffix in a username parameter.
+- Tweet items use defensive chained fallbacks for id/author/text/url/likes/views/quoted
+  fields (supporting both TwitterAPIs snake_case fields like `favorite_count`, `view_count`,
+  `is_quote`, `quoted_tweet` and legacy camelCase fields in saved files).
 - `parse_post_items` returns `(posts, stats)`; `stats` counts drops by reason. Unmonitored-
-  author and bad-timestamp drops become email warnings via `drift_warnings` (they usually mean
-  the actor's output shape changed); outside-window drops stay stdout-only.
-- The actor input sets `tweetTypes.excludeRetweets`, so the actor drops reposts before
-  billing and before they count toward `maxItems`. Don't send kaitoeasyapi-only input
-  fields such as `proxyConfig`: xquik logs them as unknown.
+  author and bad-timestamp drops become email warnings via `drift_warnings`. TwitterAPIs
+  documents that page 1 of `/user/tweets` can return `view_count: null`, so missing view
+  counts stay in stats rather than firing a false shape-drift warning, and `pick_top_posts`
+  falls back to `likes` when any post in an author's group lacks `view_count`.
 - Items whose text is nothing but emoji once URLs and whitespace are removed
   (`is_emoji_only`) are dropped as no-commentary forwards (stdout-only `emoji_only` stat).
 - Post text arrives with occasional mojibake (UTF-8 decoded as cp1252: `â€™` for `’`).
@@ -142,12 +158,11 @@ All state lives in a **named Apify key-value store**, not in the repo: store
   `X Digest - 4 New Posts (Sep 20 06:00-12:00 EDT)`), the header shows a
   `Posts scanned: Sep 20, 6:00 AM - 12:00 PM EDT (6.0 h)` line plus job
   `Started`/`Completed` times. Pinned-day runs label with the date, unfiltered replays with
-  `replay` / "No window filter (replayed dataset)".
+  `replay` / "No window filter (replayed file)".
 - Curation never drops a post. `send_email` calls `pick_top_posts`: each author's best
   `TOP_POSTS_PER_AUTHOR` (3) render in full, everything else goes to a one-line
-  "More posts" list. Rank is `relevance` (when scored), then `like_rate` (likes per view).
-  Don't rank by raw likes: each post is scored once at scrape time, and on real data raw
-  likes at 6-8 h old ran 2.5x those at 0-2 h while likes per view stayed flat. Quote posts
+  "More posts" list. Rank is `relevance` (when scored), then `like_rate` (likes per view)
+  when all posts in the author's group have view counts, or `likes` otherwise. Quote posts
   under `SHORT_QUOTE_CHARS` of own text (URLs removed) and posts scored below
   `MIN_RELEVANCE` always go to the list. All posts are still marked seen.
 - `score_posts` (optional, `GEMINI_API_KEY`) sends posts to `GEMINI_MODEL` over plain
@@ -159,44 +174,43 @@ All state lives in a **named Apify key-value store**, not in the repo: store
   never become a scrape error. Free-tier limits are per Google project and visible only in
   AI Studio: don't quote numbers.
 - Quote posts carry `quoted` (`author`, `text`, `snippet` from `quoted_tweet`,
-  mojibake-fixed and unescaped like the post text); list lines show the quoted snippet. A post item missing `viewCount` counts as `no_view_count`,
-  which `drift_warnings` reports.
+  mojibake-fixed and unescaped like the post text); list lines show the quoted snippet.
 - Top picks render grouped by author, author order shuffled every run, oldest post first
   inside a group. `group_posts_by_author` builds that structure from the top picks; the
   template iterates `author_groups` and `more_posts`, not `posts` (`posts` is still passed,
   but only for counts/empty checks). The subject counts all new posts.
 - Template context: `posts`, `author_groups`, `more_posts`, `today_str`, `today_display`,
-  `scrape_error`, `warnings` (a **list** of strings — cap hit, shape drift, usage fetch
-  failure, relevance scoring failure, first-run notice), `usage`, `started_str`,
-  `completed_str`, `window_str` (the "Posts scanned" interval). `build_plain_digest`
-  mirrors the HTML — change both or the text part silently drifts.
-- Apify cost footer comes from `client.user().limits()`: `current.monthly_usage_usd` and
-  `limits.max_monthly_usage_usd`. apify-client 3.x returns pydantic models, older 1.x/2.x
-  returns plain camelCase dicts, and `pyproject.toml` allows `>=1.8.0,<4` — hence the
-  `_field` helper. A failure here is non-fatal: it becomes a yellow warning entry. The `<4`
-  cap keeps an untested major release out of the live digest (the runner follows the latest
-  release); raise it in `pyproject.toml` only after the suite passes on the new major.
-- Post timestamps come from unstable actor keys (`createdAt`/`created_at`/`date`/`timestamp`),
-  so `parse_post_date` handles epoch numbers, ISO-8601, and the legacy
+  `scrape_error`, `warnings` (a **list** of strings — page cap hit, skipped handles, shape
+  drift, balance fetch failure, low credit balance, relevance scoring failure, first-run
+  notice), `usage`, `started_str`, `completed_str`, `window_str` (the "Posts scanned"
+  interval). `build_plain_digest` mirrors the HTML — change both or the text part silently
+  drifts.
+- Credit balance footer comes from TwitterAPIs.com's free `GET /account/me` endpoint:
+  `credits_remaining` and `credits_used`. A failure here is non-fatal (yellow warning);
+  remaining balance below `LOW_BALANCE_WARNING_USD` ($0.25) also adds a yellow warning and
+  turns the footer bar red.
+- Post timestamps come from varying keys (`createdAt`/`created_at`/`date`/`timestamp`), so
+  `parse_post_date` handles epoch numbers, ISO-8601, and Twitter's legacy
   `Fri Sep 19 09:15:00 +0000 2025` form, and returns `None` rather than raising.
 
 ## CI
 
-`.github/workflows/digest.yml` triggers on `repository_dispatch: apify-digest-ready`
-(payload `client_payload.dataset_id`) and manual `workflow_dispatch`. There is deliberately
-no `schedule:` block — an **external tool** fires the cron; do not add one. The workflow has
-a `concurrency` group (queued, not cancelled — overlapping runs race the shared state
-store), a 20-minute job timeout, and passes the dataset ID via the `DATASET_ID` env var
+`.github/workflows/digest.yml` triggers on manual `workflow_dispatch` (with optional
+`window_date` input). There is deliberately no `schedule:` block — an **external tool**
+fires the cron; do not add one. The workflow has a `concurrency` group (queued, not
+cancelled — overlapping runs race the shared `state` branch), a 20-minute job timeout,
+`permissions: contents: write` (for `GitHubStateStore`), and passes `WINDOW_DATE` via env
 rather than inline `${{ }}` interpolation in the script (shell-injection guard — keep it
 that way).
 
 `.github/workflows/private-digest.yml` is the `workflow_call` workflow the owner's private
-repo runs live. The caller keeps the triggers and the `concurrency` group and passes the 4
-required secrets, plus the optional `GEMINI_API_KEY` (`required: false`, so callers that
-don't pass it keep working), by name (`secrets: inherit` is documented only within one organization or enterprise). It is called from
-`main`, so an edit to it goes live at the next digest **without** the Tests gate: keep its
-inputs (`dataset_id`, `window_date`, `ref`) and secret names stable, and test a change with
-a manual `--dataset-id` replay from the private repo.
+repo runs live. The caller keeps the triggers, `permissions: contents: write`, and the
+`concurrency` group, and passes its secrets by name (`secrets: inherit` is documented only
+within one organization or enterprise). `TWITTERAPIS_KEY`, `APIFY_TOKEN` (legacy, for
+`ref: v1.x` rollbacks), and `GEMINI_API_KEY` are `required: false` so callers during
+transitions or rollbacks keep working. It is called from `main`, so an edit to it goes live
+at the next digest **without** the Tests gate: keep its inputs (`dataset_id`, `window_date`,
+`ref`) and secret names stable.
 
 `.github/workflows/tests.yml` runs `uv run --locked digest.py --help` and the unittest
 suite (also `--locked`, so a stale `uv.lock` fails) on Python 3.11 and 3.14 for each push
@@ -212,8 +226,8 @@ Dependency updates are automated (README "Releases"): `.github/dependabot.yml` o
 grouped Python and Actions PRs Saturday 3am ET. Majors go to separate `-major` groups:
 auto-merge bumps the version on those PRs but does not merge them, and Dependabot watch
 does not report them. Review and merge them by hand. The uv entry needs
-`allow: dependency-type: all` (the default checks only the 3 direct dependencies, not the
-rest of `uv.lock`) and `exclude-paths: handles.txt` (Dependabot parses `.txt` files as pip
+`allow: dependency-type: all` (the default checks only direct dependencies, not the rest of
+`uv.lock`) and `exclude-paths: handles.txt` (Dependabot parses `.txt` files as pip
 requirements and looked the handles up on PyPI). A Dependabot Updates run log should show
 `"allowed-updates":[{"dependency-type":"all"}]` and a `Dependency Snapshot` listing exactly
 the `uv.lock` packages.
@@ -232,13 +246,14 @@ the README "Releases" steps: bump the version, `uv lock`, push.
 `v<version>` from `pyproject.toml`, and skips when that tag exists, so a code change that
 should ship must bump the version in the same push. Don't run `gh release create` by hand.
 The owner's private runner (via `private-digest.yml`) checks out the **latest release** on
-every run, so a new release goes live at its next digest. Keep the Tests gate: it is the only thing between a push and
-the live digest.
+every run, so a new release goes live at its next digest. Keep the Tests gate: it is the
+only thing between a push and the live digest.
 
 ## Verification
 
 - `uv run --locked digest.py --help` must pass after a dependency change.
 - Run the unittest suite (command above); `tests/test_digest.py` imports `digest` from the
   repo root, so run it from there.
-- The realistic end-to-end check is a `--dataset-id` run against a known dataset and
-  inspecting the sent email. No formatter or type checker is configured.
+- The realistic end-to-end check is a run with `--save-raw raw.json` followed by
+  `--input-file raw.json` and inspecting the sent email. No formatter or type checker is
+  configured.

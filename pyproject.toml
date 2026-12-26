@@ -1,6 +1,6 @@
 [project]
 name = "x-digest"
-version = "1.5.3"
+version = "2.0.0"
 description = "Email digest of new posts from monitored X accounts"
 readme = "README.md"
 authors = [
@@ -8,8 +8,6 @@ authors = [
 ]
 requires-python = ">=3.11"
 dependencies = [
-    # <4: an untested major stays out of the live digest; raise after the suite passes.
-    "apify-client>=1.8.0,<4",
     "jinja2>=3.1.0",
     "tzdata>=2024.1",
 ]
