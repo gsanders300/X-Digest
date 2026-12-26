@@ -47,20 +47,21 @@ SMTP_TIMEOUT_SECONDS = 30
 SMTP_MAX_ATTEMPTS = 3
 SMTP_RETRY_BASE_DELAY = 2.0
 
-# Result budget for the pay-per-result actor: worst-case cost ceiling per run.
-# MAX_ITEMS_PER_HANDLE is a per-24-hours rate; the budget scales with the
-# scanned window but is capped at MAX_ITEMS_WINDOW_CAP_DAYS' worth so a long
-# outage gap cannot explode the ceiling.
-MAX_ITEMS_PER_HANDLE = 10
-MAX_ITEMS_FLOOR = 75
-MAX_ITEMS_WINDOW_CAP_DAYS = 3
+# Actor and result budget: apisamurai's free Apify plan allows 100 results per
+# run, so the hard cap is 90, leaving a 10-item margin. The cap is a total for
+# the run, not per handle or per window: a long outage gap cannot raise it, so
+# it also cannot fully backfill — the window still holds on empty/partial runs
+# and the next run rescans the interval, up to the same 90.
+ACTOR_ID = "apisamurai/x-twitter-scraper"
+MAX_ITEMS_PER_RUN = 90
 
 # Kill a hung actor run platform-side, and never let the client wait forever.
 ACTOR_TIMEOUT_SECONDS = 600
 ACTOR_WAIT_SECONDS = 660
 
-# Curation: each author's best posts appear in full; every other post is
-# listed one line each under "More posts", so nothing is dropped.
+# Curation: each author's best posts appear in full. Every other post is
+# marked seen (so it is never re-fetched or re-billed) but is not shown in
+# the email: there is no "More posts" list.
 TOP_POSTS_PER_AUTHOR = 3
 SHORT_QUOTE_CHARS = 80  # quote posts shorter than this (URLs removed) go to the list
 SNIPPET_CHARS = 140
@@ -336,11 +337,12 @@ def build_search_terms(
     return search_terms
 
 
-def max_items_budget(handle_count: int, window_hours: float = 24.0) -> int:
-    """Result cap scaled by handle count and scanned-window length."""
-    scaled = math.ceil(MAX_ITEMS_PER_HANDLE * handle_count * window_hours / 24.0)
-    cap = MAX_ITEMS_PER_HANDLE * handle_count * MAX_ITEMS_WINDOW_CAP_DAYS
-    return max(MAX_ITEMS_FLOOR, min(scaled, cap))
+def max_items_budget() -> int:
+    """Hard result cap for the run: 90 items, whatever the handle count or
+    scanned-window length. Apisamurai's free plan allows 100 results per run;
+    maxItems is per search term (see trigger_apify_scrape), so the per-term
+    cap is this total split across the search terms."""
+    return MAX_ITEMS_PER_RUN
 
 
 def trigger_apify_scrape(
@@ -352,22 +354,28 @@ def trigger_apify_scrape(
 ) -> tuple[str, str | None]:
     """Run the actor; return (dataset_id, unread_accounts_message(...))."""
     search_terms = build_search_terms(handles, window_start, window_end)
-
+    # apisamurai's maxItems is per search term, not per run: split the run cap
+    # across the terms so the run total stays under the free-plan limit.
+    # sort Top returns the most-engaged posts first, so the cap keeps the best
+    # posts instead of the first ones chronologically. excludeRetweets is a
+    # top-level boolean on this actor (xquik used tweetTypes instead);
+    # excluded reposts are dropped before billing and before counting toward
+    # maxItems.
+    per_term_items = max(1, math.ceil(max_items / len(search_terms)))
     actor_input = {
         "searchTerms": search_terms,
-        "maxItems": max_items,
-        "sort": "Latest",
-        # Dropped by the actor before billing and before counting toward maxItems.
-        "tweetTypes": {"excludeRetweets": True},
+        "maxItems": per_term_items,
+        "sort": "Top",
+        "excludeRetweets": True,
     }
 
     print(
         "Triggering synchronous run on Apify "
         f"({window_start.astimezone(timezone.utc):%Y-%m-%d %H:%M:%S} UTC through "
         f"{window_end.astimezone(timezone.utc):%Y-%m-%d %H:%M:%S} UTC, "
-        f"maxItems={max_items})..."
+        f"maxItems={per_term_items} per search term, {max_items} total)..."
     )
-    actor_client = client.actor("xquik/x-tweet-scraper")
+    actor_client = client.actor(ACTOR_ID)
     # Timeout parameter names differ between apify-client 1.x/2.x (ints) and
     # 3.x (timedeltas), so pick whichever this installed version accepts.
     call_params = inspect.signature(actor_client.call).parameters
@@ -394,18 +402,37 @@ def trigger_apify_scrape(
 
 
 def unread_accounts_message(client: ApifyClient, run) -> str | None:
-    """Return the actor's status message when the run skipped some accounts.
+    """Return the actor's status message when the run stopped short.
 
-    The actor reports SUCCEEDED even when Xquik refused most requests (HTTP 503
-    "busy"). Only its run-report record says so, with outcome "partial"; a
-    protected account alone still reports "complete".
+    Apisamurai writes a SUMMARY record saying why each input stopped; a stop
+    of "provider error", "spending limit" or "free plan limit" means posts are
+    missing. The old xquik actor wrote a run-report record with outcome
+    "partial" instead (kept: replayed xquik datasets still carry it). A plain
+    "limit reached" stop is the result cap doing its job, not a partial run,
+    so it is not reported here. A protected account alone still reports
+    "complete".
     """
     store_id = _field(run, "default_key_value_store_id", "defaultKeyValueStoreId")
-    record = client.key_value_store(store_id).get_record("run-report") if store_id else None
-    report = _field(record, "value", "value") if record else None
-    if not isinstance(report, dict) or report.get("outcome") != "partial":
+    if not store_id:
         return None
-    return _field(run, "status_message", "statusMessage") or "Run outcome: partial."
+    store = client.key_value_store(store_id)
+    record = store.get_record("run-report")
+    report = _field(record, "value", "value") if record else None
+    if isinstance(report, dict) and report.get("outcome") == "partial":
+        return _field(run, "status_message", "statusMessage") or "Run outcome: partial."
+    summary_record = store.get_record("SUMMARY")
+    summary = _field(summary_record, "value", "value") if summary_record else None
+    if summary is not None:
+        text = json.dumps(summary, default=str).lower()
+        if any(
+            reason in text
+            for reason in ("provider error", "spending limit", "free plan limit")
+        ):
+            return (
+                _field(run, "status_message", "statusMessage")
+                or "Run stopped early (see the actor run's SUMMARY record)."
+            )
+    return None
 
 
 def fetch_dataset_items(client: ApifyClient, dataset_id: str):
@@ -458,8 +485,24 @@ def is_emoji_only(text: str) -> bool:
     )
 
 
+def _first_number(item: dict, *keys: str):
+    """First non-null numeric value under any of the keys, else None.
+
+    Field names differ by actor: apisamurai rows use "likes"/"views", xquik
+    rows use "likeCount"/"viewCount".
+    """
+    for key in keys:
+        value = item.get(key)
+        if value is not None:
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
 def one_line(text: str) -> str:
-    """Text on one line, cut to SNIPPET_CHARS, for the "More posts" list."""
+    """Text on one line, cut to SNIPPET_CHARS, for quoted snippets."""
     flat = " ".join(text.split())
     return flat if len(flat) <= SNIPPET_CHARS else flat[: SNIPPET_CHARS - 1].rstrip() + "…"
 
@@ -575,11 +618,12 @@ def parse_post_items(
 
         # Likes per view, not raw likes: posts are scored once, at scrape time,
         # and raw likes grow with age.
-        views = item.get("viewCount")
+        likes = _first_number(item, "likeCount", "likes", "like_count")
+        views = _first_number(item, "viewCount", "views", "view_count")
         if views is None:
             stats["no_view_count"] += 1
         try:
-            like_rate = float(item.get("likeCount") or 0) / float(views) if views else 0.0
+            like_rate = float(likes or 0) / float(views) if views else 0.0
         except (TypeError, ValueError, ZeroDivisionError):
             like_rate = 0.0
 
@@ -819,7 +863,6 @@ def render_html_template(
     started_str: str | None = None,
     completed_str: str | None = None,
     window_str: str | None = None,
-    more_posts: list | None = None,
 ) -> str:
     template_file = Path(TEMPLATE_PATH)
     if not template_file.exists():
@@ -841,7 +884,6 @@ def render_html_template(
         started_str=started_str,
         completed_str=completed_str,
         window_str=window_str,
-        more_posts=more_posts or [],
     )
 
 
@@ -855,7 +897,6 @@ def build_plain_digest(
     started_str: str | None = None,
     completed_str: str | None = None,
     window_str: str | None = None,
-    more_posts: list | None = None,
 ) -> str:
     lines = ["X Daily Digest", format_digest_date(today_str), ""]
 
@@ -892,17 +933,6 @@ def build_plain_digest(
                     lines += [f"    - {link}" for link in post["links"]]
                 lines.append(f"  {post['url']}")
                 lines.append("")
-        if more_posts:
-            lines.append(f"-- More posts ({len(more_posts)}) --")
-            for post in more_posts:
-                line = f"  @{post['author']}: {post.get('snippet') or post['text']}"
-                quoted = post.get("quoted")
-                if quoted:
-                    who = f"@{quoted['author']}" if quoted["author"] else "a post"
-                    line += f" (quoting {who}: {quoted['snippet']})"
-                lines.append(line)
-                lines.append(f"  {post['url']}")
-            lines.append("")
     elif not scrape_error:
         lines += [
             "No new posts from the monitored X accounts in the scanned window.",
@@ -954,7 +984,9 @@ def send_email(
         today_str = datetime.now(display_timezone()).strftime("%Y-%m-%d")
     if not subject_label:
         subject_label = today_str
-    top_posts, more_posts = pick_top_posts(posts)
+    # Only the top picks render; the rest were already marked seen at parse
+    # time, so dropping them from the email never re-fetches them.
+    top_posts, _ = pick_top_posts(posts)
     author_groups = group_posts_by_author(top_posts)
     completed_at = datetime.now(display_timezone())
     started_str = format_job_time(job_start) if job_start else None
@@ -978,7 +1010,6 @@ def send_email(
                 started_str,
                 completed_str,
                 window_str,
-                more_posts,
             )
         )
         msg.add_alternative(
@@ -992,7 +1023,6 @@ def send_email(
                 started_str,
                 completed_str,
                 window_str,
-                more_posts,
             ),
             subtype="html",
         )
@@ -1134,11 +1164,7 @@ def main():
     try:
         handles, excluded_keywords = load_handles(HANDLES_FILE)
         allowed_handles = {handle.lower() for handle in handles}
-        if window_start is not None and window_end is not None:
-            window_hours = (window_end - window_start).total_seconds() / 3600.0
-        else:
-            window_hours = 24.0
-        max_items = max_items_budget(len(handles), window_hours)
+        max_items = max_items_budget()
         dataset_id = args.dataset_id
         if not dataset_id:
             dataset_id, scrape_partial = trigger_apify_scrape(

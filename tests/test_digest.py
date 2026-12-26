@@ -240,12 +240,11 @@ class DigestTests(unittest.TestCase):
         self.assertIn("1 scraped item(s)", warnings[1])
         self.assertEqual(digest.drift_warnings({"emoji_only": 5, "outside_window": 2}), [])
 
-    def test_max_items_budget_scales_with_handles_and_window(self):
-        self.assertEqual(digest.max_items_budget(3, 24.0), 75)  # floor
-        self.assertEqual(digest.max_items_budget(20, 24.0), 200)  # per-day rate
-        self.assertEqual(digest.max_items_budget(11, 6.0), 75)  # short window -> floor
-        self.assertEqual(digest.max_items_budget(11, 24.0 * 10), 330)  # 3-day cap
-        self.assertEqual(digest.max_items_budget(2, 24.0 * 10), 75)  # floor beats cap
+    def test_max_items_budget_is_a_hard_90(self):
+        # Hard total per run, whatever the handle count or window length: the
+        # free Apify plan allows 100 results per run, so 90 leaves a margin.
+        self.assertEqual(digest.MAX_ITEMS_PER_RUN, 90)
+        self.assertEqual(digest.max_items_budget(), 90)
 
     def test_scan_window_continues_from_last_run_with_overlap(self):
         job_start = datetime(2026, 9, 20, 12, 0, 4, tzinfo=timezone.utc)
@@ -390,11 +389,59 @@ class DigestTests(unittest.TestCase):
 
     def test_scrape_uses_actor_default_build(self):
         # The actor's own defaults pick its build and memory; retweets stay out.
+        # apisamurai takes a top-level excludeRetweets boolean (xquik used
+        # tweetTypes), sorts Top so the cap keeps the most-engaged posts, and
+        # caps maxItems per search term, not per run.
         calls = []
 
         class FakeActor:
             def call(self, run_input=None, run_timeout=None, wait_duration=None, **kwargs):
                 calls.append({"run_input": run_input, **kwargs})
+                return {"defaultDatasetId": "ds1"}
+
+        class FakeClient:
+            def __init__(self):
+                self.actor_name = None
+
+            def actor(self, name):
+                self.actor_name = name
+                return FakeActor()
+
+        start = datetime(2026, 9, 20, 6, tzinfo=timezone.utc)
+        end = datetime(2026, 9, 20, 12, tzinfo=timezone.utc)
+        client = FakeClient()
+
+        dataset_id, unread = digest.trigger_apify_scrape(
+            client, ["user1"], start, end, 30
+        )
+
+        self.assertEqual(dataset_id, "ds1")
+        self.assertIsNone(unread)
+        self.assertEqual(client.actor_name, "apisamurai/x-twitter-scraper")
+        self.assertNotIn("build", calls[0])
+        self.assertNotIn("memory_mbytes", calls[0])
+        self.assertEqual(
+            calls[0]["run_input"],
+            {
+                "searchTerms": [
+                    "(from:user1) -filter:replies "
+                    f"since_time:{int(start.timestamp())} until_time:{int(end.timestamp())}"
+                ],
+                "maxItems": 30,
+                "sort": "Top",
+                "excludeRetweets": True,
+            },
+        )
+        self.assertNotIn("tweetTypes", calls[0]["run_input"])
+
+    def test_scrape_splits_run_cap_across_search_terms(self):
+        # maxItems is per search term on apisamurai: 90 total over 2 terms is
+        # 45 per term, so the run total stays under the free-plan 100 cap.
+        calls = []
+
+        class FakeActor:
+            def call(self, run_input=None, run_timeout=None, wait_duration=None, **kwargs):
+                calls.append(run_input)
                 return {"defaultDatasetId": "ds1"}
 
         class FakeClient:
@@ -404,20 +451,26 @@ class DigestTests(unittest.TestCase):
         start = datetime(2026, 9, 20, 6, tzinfo=timezone.utc)
         end = datetime(2026, 9, 20, 12, tzinfo=timezone.utc)
 
-        dataset_id, unread = digest.trigger_apify_scrape(
-            FakeClient(), ["user1"], start, end, 30
+        digest.trigger_apify_scrape(
+            FakeClient(), [f"user{i}" for i in range(9)], start, end, 90
         )
 
-        self.assertEqual(dataset_id, "ds1")
-        self.assertIsNone(unread)
-        self.assertNotIn("build", calls[0])
-        self.assertNotIn("memory_mbytes", calls[0])
-        self.assertEqual(calls[0]["run_input"]["tweetTypes"], {"excludeRetweets": True})
+        self.assertEqual(len(calls[0]["searchTerms"]), 2)
+        self.assertEqual(calls[0]["maxItems"], 45)
 
     def test_partial_actor_run_reports_unread_accounts(self):
         # Shapes from real xquik runs: busy targets give "partial"; a protected
-        # account alone still gives "complete".
-        reports = {"busy": {"outcome": "partial"}, "ok": {"outcome": "complete"}}
+        # account alone still gives "complete". Apisamurai writes a SUMMARY
+        # record instead: "provider error" / "spending limit" / "free plan
+        # limit" mean posts are missing, while "limit reached" is the result
+        # cap doing its job and is not a partial run.
+        reports = {
+            "busy": {"outcome": "partial"},
+            "ok": {"outcome": "complete"},
+            "summary-bad": {"inputs": [{"stopped": "provider error"}]},
+            "summary-free": {"inputs": [{"stopped": "free plan limit"}]},
+            "summary-limit": {"inputs": [{"stopped": "limit reached"}]},
+        }
 
         class FakeClient:
             def key_value_store(self, store_id):
@@ -429,6 +482,12 @@ class DigestTests(unittest.TestCase):
         )  # apify-client 3.x model
         ok_run = {"defaultKeyValueStoreId": "ok", "statusMessage": "Finished."}
         old_build_run = {"defaultKeyValueStoreId": "none", "statusMessage": "Finished."}
+        summary_bad_run = mock.Mock(
+            default_key_value_store_id="summary-bad",
+            status_message="Some inputs failed.",
+        )
+        summary_free_run = {"defaultKeyValueStoreId": "summary-free", "statusMessage": ""}
+        summary_limit_run = {"defaultKeyValueStoreId": "summary-limit", "statusMessage": "Finished."}
 
         self.assertEqual(
             digest.unread_accounts_message(FakeClient(), busy_run),
@@ -436,6 +495,15 @@ class DigestTests(unittest.TestCase):
         )
         self.assertIsNone(digest.unread_accounts_message(FakeClient(), ok_run))
         self.assertIsNone(digest.unread_accounts_message(FakeClient(), old_build_run))
+        self.assertEqual(
+            digest.unread_accounts_message(FakeClient(), summary_bad_run),
+            "Some inputs failed.",
+        )
+        self.assertEqual(
+            digest.unread_accounts_message(FakeClient(), summary_free_run),
+            "Run stopped early (see the actor run's SUMMARY record).",
+        )
+        self.assertIsNone(digest.unread_accounts_message(FakeClient(), summary_limit_run))
 
     def test_subject_flags_empty_scrape_below_scraper_error(self):
         self.assertEqual(
@@ -490,6 +558,27 @@ class DigestTests(unittest.TestCase):
         send_email, save_run_metadata = self._run_sliding_main([{"id": "1"}], ["1"])
 
         self.assertFalse(send_email.call_args.kwargs["scrape_empty"])
+        save_run_metadata.assert_called_once()
+
+    def test_cap_hit_run_warns_but_still_advances_window(self):
+        # A full 90-item cap means posts may be missing, but the run itself
+        # was healthy: the window advances instead of rescanning the interval
+        # forever. (An empty or partial run holds the window; see the tests
+        # either side of this one.)
+        items = [
+            {
+                "id": str(i),
+                "author": {"userName": "user1"},
+                "text": f"post {i}",
+                "createdAt": "2026-09-20T08:00:00Z",
+            }
+            for i in range(90)
+        ]
+        send_email, save_run_metadata = self._run_sliding_main(items, [])
+
+        self.assertTrue(
+            any("full result cap of 90 items" in w for w in send_email.call_args.kwargs["warnings"])
+        )
         save_run_metadata.assert_called_once()
 
     def test_partial_scrape_sends_posts_but_does_not_advance_window(self):
@@ -587,25 +676,82 @@ class DigestTests(unittest.TestCase):
         self.assertEqual({p["id"] for p in top}, {"on-topic", "unscored", "loose"})
         self.assertEqual({p["id"] for p in rest}, {"viral-offtopic", "loose-low"})
 
-    def test_email_bodies_show_quotes_and_more_posts(self):
+    def test_email_bodies_show_quotes_and_top_picks_only(self):
+        # No "More posts" list: the rest are marked seen at parse time but
+        # never rendered.
         quoted = {"author": "other", "text": "That’s “it” 🔥", "snippet": "That’s “it” 🔥"}
         posts = [self._post(str(i), like_rate=i / 100, quoted=quoted) for i in range(4)]
 
         top, rest = digest.pick_top_posts(posts)
+        self.assertEqual(len(rest), 1)
         groups = digest.group_posts_by_author(top)
-        html = digest.render_html_template(posts, "2026-09-20", groups, more_posts=rest)
-        plain = digest.build_plain_digest(posts, "2026-09-20", groups, more_posts=rest)
+        html = digest.render_html_template(posts, "2026-09-20", groups)
+        plain = digest.build_plain_digest(posts, "2026-09-20", groups)
 
         self.assertIn("That’s “it” 🔥", html)
-        self.assertIn("More posts (1)", html)
-        self.assertIn("https://x.com/user1/status/0", html)
+        self.assertNotIn("More posts", html)
+        self.assertNotIn("More posts", plain)
+        self.assertIn("https://x.com/user1/status/2", html)
+        self.assertNotIn("https://x.com/user1/status/0", html)
+        self.assertNotIn("https://x.com/user1/status/0", plain)
         self.assertIn("  > @other: That’s “it” 🔥", plain)
-        self.assertIn("-- More posts (1) --", plain)
-        self.assertIn("  @user1: text 0 (quoting @other: That’s “it” 🔥)", plain)
-        self.assertIn("(quoting @other: That’s “it” 🔥)</span>", html)
         self.assertEqual(
             digest.subject_line(posts, None, "w"), "X Digest - 4 New Posts (w)"
         )
+
+    def test_parser_accepts_apisamurai_like_and_view_fields(self):
+        items = [
+            {
+                "id": "a",
+                "author": {"userName": "sama"},
+                "text": "Apisamurai row",
+                "likes": 50,
+                "views": 1000,
+            },
+            {
+                "id": "b",
+                "author": {"userName": "sama"},
+                "text": "No views",
+                "likes": 5,
+            },
+        ]
+
+        posts, stats = digest.parse_post_items(items, set(), allowed_handles={"sama"})
+
+        self.assertEqual(posts[0]["like_rate"], 0.05)
+        self.assertEqual(posts[1]["like_rate"], 0.0)
+        self.assertEqual(stats["no_view_count"], 1)
+
+    def test_large_run_marks_every_post_seen_but_renders_only_top_picks(self):
+        # 120 parsed posts (4 authors x 30): all 120 IDs are remembered, only
+        # 3 per author render, and there is no More section.
+        items = []
+        for author in ("user1", "user2", "user3", "user4"):
+            for i in range(30):
+                items.append({
+                    "id": f"{author}-{i}",
+                    "author": {"userName": author},
+                    "text": f"post {author}-{i}",
+                    "likeCount": i,
+                    "viewCount": 100,
+                })
+        seen_ids = set()
+
+        posts, _ = digest.parse_post_items(items, seen_ids, allowed_handles={"user1", "user2", "user3", "user4"})
+
+        self.assertEqual(len(posts), 120)
+        self.assertEqual(len(seen_ids), 120)
+        top, rest = digest.pick_top_posts(posts)
+        self.assertEqual(len(top), 12)
+        self.assertEqual(len(rest), 108)
+        groups = digest.group_posts_by_author(top)
+        html = digest.render_html_template(posts, "2026-09-20", groups)
+        plain = digest.build_plain_digest(posts, "2026-09-20", groups)
+        self.assertNotIn("More posts", html)
+        self.assertNotIn("More posts", plain)
+        self.assertIn("https://x.com/user1/status/user1-29", html)
+        self.assertNotIn("https://x.com/user1/status/user1-0", html)
+        self.assertNotIn("https://x.com/user1/status/user1-0", plain)
 
     def _gemini_reply(self, scores):
         text = json.dumps([{"index": i, "score": s} for i, s in scores.items()])
