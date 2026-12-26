@@ -35,13 +35,23 @@ uv run --locked python -m unittest discover -s tests  # run the test suite
 - Running `digest.py` from another directory needs `--project <repo dir>`, or uv won't
   find the dependencies.
 - Prefer `--dataset-id` for any iteration on parsing/rendering/email. Every scrape hits a
-  pay-per-result actor (`xquik/x-tweet-scraper`). It replaced
+  pay-per-result actor (`apisamurai/x-twitter-scraper` since v1.6.0). It replaced
+  `xquik/x-tweet-scraper` on 2026-12-26, after xquik started returning nothing on
+  free-plan API runs (its docs now say all its actors need a paid Apify plan).
+  xquik itself replaced
   `kaitoeasyapi/twitter-x-data-tweet-scraper-pay-per-result-cheapest` on 2026-11-23, after
   kaitoeasyapi blocked API runs from Apify free-plan accounts (it returned one `mock_tweet`
-  item with `id: -1` instead of posts). xquik runs on the free plan over the API.
+  item with `id: -1` instead of posts). Apisamurai runs on the free plan over the API,
+  up to 100 results per run.
 - `--dataset-id` **without** `--window-date` skips window filtering entirely (a replayed
   dataset may cover any period); dedup and the author allowlist still apply. Pass
   `--window-date YYYY-MM-DD` to force filtering to one UTC day.
+- The actor is `apisamurai/x-twitter-scraper` since v1.6.0, when xquik started
+  returning nothing on free-plan API runs (its docs now say all its actors need
+  a paid Apify plan). Apisamurai charges $0.25 per 1,000 tweets and allows up
+  to 100 results per run on the free plan, so the run cap is a hard 90 (see
+  "Scraping details"). Verify the actor page before trusting the price/limit:
+  gates have changed without notice before.
 
 ## Env vars
 
@@ -71,17 +81,21 @@ All state lives in a **named Apify key-value store**, not in the repo: store
   failed sends, replay/pinned runs (`--dataset-id`/`--window-date`), or a scrape that
   returned **zero raw items** (`scrape_empty`), so that interval is automatically re-scanned
   by the next run. Zero raw items is how a broken actor build looks: it reports SUCCEEDED
-  with an empty dataset (v1.0.2 sent "No New Posts" for 9 days this way). xquik also
+  with an empty dataset (v1.0.2 sent "No New Posts" for 9 days this way). The actor also
   returns zero items for a genuinely quiet window (no placeholder row), so a quiet window
   holds too and the next run rescans it. Such runs get a
   `Scraper Returned Nothing` subject and a warning but still exit 0.
-- It also does not advance on a **partial** scrape (`scrape_partial`): the actor's
-  `run-report` record (in the run's default key-value store) has `outcome: "partial"` when
-  some accounts went unread, usually Xquik answering HTTP 503 "busy". The actor still
-  reports SUCCEEDED. `unread_accounts_message` reads the record. The posts that did arrive
-  are sent and marked seen, a warning quotes the actor's status message, and the next run
-  rescans the interval. A protected account alone reports `"complete"`. Before v1.5.1, a
-  1-post partial run on 2026-12-18 advanced the window and skipped 16 hours of posts.
+- It also does not advance on a **partial** scrape (`scrape_partial`): apisamurai's
+  `SUMMARY` record (in the run's default key-value store) says why each input stopped,
+  and `unread_accounts_message` treats "provider error", "spending limit" and "free
+  plan limit" as partial — a plain "limit reached" is the result cap doing its job,
+  not a partial run. The old xquik actor wrote a `run-report` record with outcome
+  `"partial"` instead (usually Xquik answering HTTP 503 "busy"); that path is kept
+  for replayed xquik datasets. Either way the actor still reports SUCCEEDED. The
+  posts that did arrive are sent and marked seen, a warning quotes the actor's
+  status message, and the next run rescans the interval. A protected account alone
+  reports `"complete"`. Before v1.5.1, a 1-post partial run on 2026-12-18 advanced
+  the window and skipped 16 hours of posts.
 - Re-running after a successful send produces a "No New Posts" email covering a short window
   — the second run is not a no-op bug. To force a resend of an interval, clear or edit the
   `run_metadata` record (and if needed `seen_post_ids`) in the Apify console.
@@ -101,11 +115,16 @@ All state lives in a **named Apify key-value store**, not in the repo: store
   `from:a OR from:b ... -filter:replies since_time:<epoch> until_time:<epoch>` — unix-epoch
   operators, precise to the second. This is deliberate on a pay-per-result actor: date-only
   `since:`/`until:` would re-fetch (and re-bill) the same day's posts on every run.
-- `maxItems` scales with handle count **and** window length:
-  `max(75, ceil(10 * handles * window_hours / 24))`, capped at 3 days' worth
-  (`max_items_budget`) so a long outage gap cannot explode the cost ceiling. When a scrape
-  we triggered returns a full cap of items, a yellow truncation warning is added to the
-  email. The cap is also the worst-case cost ceiling per run.
+- `maxItems` is a hard total of 90 per run (`MAX_ITEMS_PER_RUN`, `max_items_budget`),
+  whatever the handle count or window length — the free-plan cap is 100 results
+  per run, so 90 leaves a margin. Apisamurai's `maxItems` is per search term, so
+  `trigger_apify_scrape` splits the 90 across the terms (`ceil(90 / terms)` per
+  term). The actor sorts `Top`, so the cap keeps the most-engaged posts in the
+  window, not the first ones chronologically; fresh posts lose out to older ones
+  that have had time to collect engagement. A long outage gap cannot raise the
+  cap, so it cannot fully backfill either. When a scrape we triggered returns a
+  full cap of items, a yellow truncation warning is added to the email. The cap
+  is also the worst-case cost ceiling per run.
 - The actor call carries a 600 s platform-side run timeout and a 660 s client wait. The
   timeout kwargs differ by client version (`timeout_secs`/`wait_secs` in 1.x/2.x,
   `run_timeout`/`wait_duration` timedeltas in 3.x), so `trigger_apify_scrape` picks them by
@@ -120,9 +139,16 @@ All state lives in a **named Apify key-value store**, not in the repo: store
 - `parse_post_items` returns `(posts, stats)`; `stats` counts drops by reason. Unmonitored-
   author and bad-timestamp drops become email warnings via `drift_warnings` (they usually mean
   the actor's output shape changed); outside-window drops stay stdout-only.
-- The actor input sets `tweetTypes.excludeRetweets`, so the actor drops reposts before
-  billing and before they count toward `maxItems`. Don't send kaitoeasyapi-only input
-  fields such as `proxyConfig`: xquik logs them as unknown.
+- The actor input sets top-level `excludeRetweets: true`, so the actor drops reposts
+  before billing and before they count toward `maxItems`. (xquik used
+  `tweetTypes.excludeRetweets`; apisamurai does not accept that shape.) Don't send
+  kaitoeasyapi-only input fields such as `proxyConfig`: xquik logged them as unknown.
+- Apisamurai rows use `likes`/`views` where xquik used `likeCount`/`viewCount`;
+  `parse_post_items` accepts both via `_first_number`, so the likes-per-view
+  ranking still works. The search terms still use `since_time:`/`until_time:`
+  epoch operators — that is unverified on apisamurai; the client-side window
+  filter in `parse_post_items` is the backstop, and the first live run must
+  confirm the window is honoured (see the v1.6.0 PR).
 - Items whose text is nothing but emoji once URLs and whitespace are removed
   (`is_emoji_only`) are dropped as no-commentary forwards (stdout-only `emoji_only` stat).
 - Post text arrives with occasional mojibake (UTF-8 decoded as cp1252: `â€™` for `’`).
@@ -143,13 +169,15 @@ All state lives in a **named Apify key-value store**, not in the repo: store
   `Posts scanned: Sep 20, 6:00 AM - 12:00 PM EDT (6.0 h)` line plus job
   `Started`/`Completed` times. Pinned-day runs label with the date, unfiltered replays with
   `replay` / "No window filter (replayed dataset)".
-- Curation never drops a post. `send_email` calls `pick_top_posts`: each author's best
-  `TOP_POSTS_PER_AUTHOR` (3) render in full, everything else goes to a one-line
-  "More posts" list. Rank is `relevance` (when scored), then `like_rate` (likes per view).
-  Don't rank by raw likes: each post is scored once at scrape time, and on real data raw
-  likes at 6-8 h old ran 2.5x those at 0-2 h while likes per view stayed flat. Quote posts
-  under `SHORT_QUOTE_CHARS` of own text (URLs removed) and posts scored below
-  `MIN_RELEVANCE` always go to the list. All posts are still marked seen.
+- Curation shows only the top picks. `send_email` calls `pick_top_posts`: each author's best
+  `TOP_POSTS_PER_AUTHOR` (3) render in full; everything else is marked seen but is not
+  shown anywhere in the email — there is no "More posts" list since v1.6.0. Rank is
+  `relevance` (when scored), then `like_rate` (likes per view). Don't rank by raw likes:
+  each post is scored once at scrape time, and on real data raw likes at 6-8 h old ran
+  2.5x those at 0-2 h while likes per view stayed flat. Quote posts under
+  `SHORT_QUOTE_CHARS` of own text (URLs removed) and posts scored below
+  `MIN_RELEVANCE` never make top picks. All posts are still marked seen, so the
+  subject line's count can exceed the number of posts shown.
 - `score_posts` (optional, `GEMINI_API_KEY`) sends posts to `GEMINI_MODEL` over plain
   `urllib` (no SDK dependency) in batches of 10 keyed by position, with a 1-item request for
   any position the reply misses. Short quotes are never sent (they can't be top picks).
@@ -163,9 +191,9 @@ All state lives in a **named Apify key-value store**, not in the repo: store
   which `drift_warnings` reports.
 - Top picks render grouped by author, author order shuffled every run, oldest post first
   inside a group. `group_posts_by_author` builds that structure from the top picks; the
-  template iterates `author_groups` and `more_posts`, not `posts` (`posts` is still passed,
-  but only for counts/empty checks). The subject counts all new posts.
-- Template context: `posts`, `author_groups`, `more_posts`, `today_str`, `today_display`,
+  template iterates `author_groups`, not `posts` (`posts` is still passed, but only
+  for counts/empty checks). The subject counts all new posts.
+- Template context: `posts`, `author_groups`, `today_str`, `today_display`,
   `scrape_error`, `warnings` (a **list** of strings — cap hit, shape drift, usage fetch
   failure, relevance scoring failure, first-run notice), `usage`, `started_str`,
   `completed_str`, `window_str` (the "Posts scanned" interval). `build_plain_digest`

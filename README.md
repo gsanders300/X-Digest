@@ -59,13 +59,15 @@ You must have these items:
 - An [Apify](https://apify.com/) account
 - A Gmail account
 
-The job uses a paid Apify actor:
-[xquik/x-tweet-scraper](https://apify.com/xquik/x-tweet-scraper).
+The job uses a pay-per-result Apify actor:
+[apisamurai/x-twitter-scraper](https://apify.com/apisamurai/x-twitter-scraper).
 The actor charges for each post that it returns. A run with no results costs no result
-charge. Apify also charges for platform usage. On 2026-11-23, the actor page showed a
-price of $0.15 for each 1,000 posts on all Apify plans, and an API-started run on the
-Apify free plan returned posts. Examine the actor page for the current price and limits.
-The [item budget](#item-budget) sets the maximum number of posts for each run.
+charge. Apify also charges for platform usage. The actor page showed a price of $0.25
+for each 1,000 posts on all Apify plans, and an API-started run on the Apify free plan
+returned up to 100 results. Examine the actor page for the current price and limits:
+the previous actor, xquik, stopped returning posts on free-plan API runs in
+December 2026, so a gate can change without notice. The [item budget](#item-budget)
+sets the maximum number of posts for each run.
 
 ### Step 1: Install uv
 
@@ -216,12 +218,13 @@ The program does these steps:
 The program uses this actor:
 
 ```text
-xquik/x-tweet-scraper
+apisamurai/x-twitter-scraper
 ```
 
 The actor runs synchronously with its default build and memory. The actor run stops after
 600 seconds. The program waits a maximum of 660 seconds for the actor. The actor removes
-reposts before it charges for them, so reposts do not use the item budget.
+reposts before it charges for them, so reposts do not use the item budget. The actor
+sorts `Top`, so the item budget keeps the most-engaged posts in the window.
 
 ## Scan window
 
@@ -282,24 +285,16 @@ The scan window does not use `DISPLAY_TZ`.
 
 ## Item budget
 
-The program calculates a maximum item count for each scrape:
-
-```text
-maxItems = max(75, ceil(10 * handles * window_hours / 24))
-```
-
-The budget has an upper limit of three days of items (`30 * handles`). A long gap between
-runs cannot make the cost ceiling too large. The 75-item minimum still applies when it is
-above that limit. When a scrape returns the full budget, the email shows a yellow
-truncation warning.
-
-Example budgets for 24 handles:
-
-| Window | Budget |
-| --- | --- |
-| 6 hours | 75 (minimum) |
-| 24 hours | 240 |
-| 10 days | 720 (three-day limit) |
+The program caps each scrape at 90 items in total (`MAX_ITEMS_PER_RUN` in
+`digest.py`), whatever the number of handles or the length of the scanned window.
+The Apify free plan allows 100 results per run for this actor, so 90 leaves a
+10-item margin. The actor's `maxItems` applies to each search term, not to the
+run, so the program splits the 90 across the search terms (for example, 45 per
+term with two terms). When a scrape returns the full budget, the email shows a
+yellow truncation warning. A long gap between runs cannot raise the budget, so
+it cannot fully backfill either: after a gap the next run covers the missed
+interval only up to 90 posts, and the most-engaged ones win because the actor
+sorts `Top`.
 
 ## Display time
 
@@ -326,7 +321,8 @@ invalid timestamp add a yellow warning to the email. These removals usually show
 in the actor result format.
 
 The actor result format is not stable. The program accepts multiple field names for the
-post ID, author, text, URL, links, and timestamp. It accepts ISO 8601 timestamps, Unix
+post ID, author, text, URL, links, timestamp, and like and view counts
+(`likeCount`/`likes`, `viewCount`/`views`). It accepts ISO 8601 timestamps, Unix
 timestamps in seconds or milliseconds, and the legacy X timestamp format.
 
 ## Handle file
@@ -357,23 +353,23 @@ The program does these actions:
 - It stops with an error if the file does not exist or has no handles.
 
 The program puts a maximum of eight handles in one search term. It creates more search
-terms when the file has more than eight handles. The item budget applies to all search
-terms together.
+terms when the file has more than eight handles. The item budget of 90 applies to all
+search terms together.
 
 ## Top picks
 
 The email shows a maximum of three posts from each author in full (`TOP_POSTS_PER_AUTHOR`
-in `digest.py`). The other posts go to a `More posts` list at the end of the email, with
-one line of text and a link for each post. The program does not remove a post at this
-step.
+in `digest.py`). The other posts are not shown in the email at all. They are still
+remembered as seen, so the program never fetches or pays for them again, and the
+subject line still counts them.
 
 The program puts the posts of each author in sequence by likes per view. It does not use
 the raw number of likes, because the program gets each post only one time, and an older
 post has more time to get likes.
 
-A quote post with less than 80 characters of its own text (`SHORT_QUOTE_CHARS`) always
-goes to the list. A quote post in full shows the text of the quoted post below its own
-text. A quote post in the list shows the start of the quoted post after its own text.
+A quote post with less than 80 characters of its own text (`SHORT_QUOTE_CHARS`) never
+makes the top picks. A quote post in full shows the text of the quoted post below its own
+text.
 
 ### Relevance ranking (optional)
 
@@ -383,9 +379,9 @@ gives each post a score from 1 (not related) to 5 (directly related) against the
 file. The program then does these actions:
 
 - It puts the posts of each author in sequence by score, and then by likes per view.
-- It puts a post with a score less than 3 (`MIN_RELEVANCE`) in the list, not in full.
+- It keeps a post with a score less than 3 (`MIN_RELEVANCE`) out of the top picks.
 - It sends a second request for one post when the model does not score it.
-- It does not send short quote posts, because they always go to the list.
+- It does not send short quote posts, because they never make the top picks.
 
 The default interests file is `interests.txt` in the working folder. Write one interest on
 each line. The program ignores empty lines and lines that start with `#`. Example:
@@ -480,7 +476,6 @@ The email contains these parts:
 | Yellow warning banner | One or more warnings exist |
 | Grey no-post notice | There are no new posts and no scraper error |
 | Author sections with the top picks | There are new posts |
-| `More posts` list | Some posts are not top picks |
 | Apify usage bar | Apify usage data is available |
 
 The header shows the job start time, the job completion time, and a `Posts scanned` line
@@ -504,8 +499,7 @@ The yellow warning banner can contain these entries:
 
 The program puts the top picks from one author in one section (see
 [Top picks](#top-picks)). It puts the oldest post first in each section. It changes the
-sequence of author sections on each run. The `More posts` list is in sequence by author,
-and then by time.
+sequence of author sections on each run.
 
 The usage bar has these colors:
 
@@ -833,7 +827,7 @@ The tests verify these functions:
 - Scan window calculation: normal, first run, and future metadata
 - Run metadata storage and validation
 - Search query epoch bounds
-- Item budget scaling and limits
+- Hard 90-item budget, split across search terms
 - EST and EDT display
 - Window interval and subject formatting
 - Actor call with the actor's default build
@@ -874,7 +868,6 @@ The repository does not have a formatter, a linter, or a type checker.
 | --- | --- | --- |
 | `posts` | List | The accepted new posts |
 | `author_groups` | List | The top picks grouped by author |
-| `more_posts` | List | The posts that are not top picks |
 | `today_str` | String | The digest date in `YYYY-MM-DD` format |
 | `today_display` | String | The digest date in long format |
 | `scrape_error` | String or `None` | The collection error |
@@ -963,7 +956,7 @@ access adapt to the installed version.
 | `Email attempt 1/3 failed` | An SMTP or network error occurred. | Wait for the automatic retry. |
 | The email has a red banner. | A collection step failed. | Read the banner and examine the actor or dataset. |
 | The email has a yellow banner. | A warning occurred. | Read the warning entries. |
-| The email warns that the scraper could not read every account. | The actor skipped some accounts, usually because Xquik was busy (HTTP 503). The actor run still shows `SUCCEEDED`. | No action is necessary. The window holds, so the next run scans the interval again. If the warning repeats for a day, examine the actor runs in the Apify console. |
+| The email warns that the scraper could not read every account. | The actor stopped early: a provider error, a spending limit, or the free-plan limit (see the actor run's `SUMMARY` record). The actor run still shows `SUCCEEDED`. | No action is necessary. The window holds, so the next run scans the interval again. If the warning repeats for a day, examine the actor runs in the Apify console. |
 | The email warns about the item budget. | The scrape returned the full budget. | Posts can be missing. Increase the run frequency, or accept the limit. |
 | The email warns about removed items. | The actor result format changed. | Examine the dataset items and update `parse_post_items`. |
 | The email warns that relevance scores are missing. | A Gemini request failed, for example at a rate limit. | Read the error in the warning. The posts without a score are ranked by likes per view. |
@@ -973,8 +966,9 @@ access adapt to the installed version.
 
 ## Known limits
 
-- The item budget limits each run. The job can miss posts when the accounts publish more
-  than the budget. The email shows a warning when this occurs.
+- The item budget is a hard 90 posts per run. The job can miss posts when the accounts
+  publish more than the budget, and a long gap cannot fully backfill. The email shows a
+  warning when the budget is hit.
 - The job keeps only the newest 1000 sent IDs.
 - The actor result format can change.
 - A quiet window with no posts returns zero items, so its email says

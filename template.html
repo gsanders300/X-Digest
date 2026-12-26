@@ -122,20 +122,6 @@
       white-space: pre-line;
       word-break: break-word;
     }
-    .more-item {
-      margin: 8px 0 0 12px;
-      font-size: 13px;
-      line-height: 1.4;
-      word-break: break-word;
-    }
-    .more-quoted {
-      color: #546e7a;
-    }
-    .more-item a {
-      color: #0077b5;
-      font-weight: bold;
-      text-decoration: none;
-    }
     .link {
       color: #0077b5;
       font-size: 14px;
@@ -258,19 +244,6 @@
       {% endfor %}
     </div>
     {% endfor %}
-
-    {% if more_posts %}
-    <div class="author-section">
-      <div class="author-heading">More posts ({{ more_posts|length }})</div>
-      {% for post in more_posts %}
-      <div class="more-item">
-        <a href="{{ post.url }}" target="_blank" rel="noopener noreferrer">@{{ post.author }}</a>
-        {{ post.snippet or post.text }}
-        {% if post.quoted %}<span class="more-quoted">(quoting {{ '@' ~ post.quoted.author if post.quoted.author else 'a post' }}: {{ post.quoted.snippet }})</span>{% endif %}
-      </div>
-      {% endfor %}
-    </div>
-    {% endif %}
 
     {% if usage %}
     <div class="usage">
