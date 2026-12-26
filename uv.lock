@@ -13,7 +13,7 @@ wheels = [
 
 [[package]]
 name = "apify-client"
-version = "3.6.0"
+version = "3.6.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "colorama" },
@@ -22,9 +22,9 @@ dependencies = [
     { name = "pydantic", extra = ["email"] },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/57/ba/7882eaa5253f96c6dbd8e1a1b7bc536ad7f7fd9e5ba7cfcdf14029011598/apify_client-3.6.0.tar.gz", hash = "sha256:d7464f6d451828486e032d758f75d9c399acd35bb0cd59d591aa9c6f3e97dd90", size = 201362, upload-time = "2026-12-02T14:27:14.252Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b7/b5/f1b0d284fe592ec381fa151eb71b7c1bb5b381c8d7396721ea67d9c876c1/apify_client-3.6.1.tar.gz", hash = "sha256:cf3f21d870596f9d98671faaba9c0ba236d211aca6c48bedbd4e90edeb1bdd9a", size = 203518, upload-time = "2026-12-18T11:04:16.542Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/12/3e/befd6d80c56e2ad20ae63b9ab4832d2399ed5804641ea56c88ef66ab56de/apify_client-3.6.0-py3-none-any.whl", hash = "sha256:b2a6ef2df4b6130c0c3d7d421b151ec67ef0736cbe4d2ca86eb8ec8142a0a3ef", size = 209537, upload-time = "2026-12-02T14:27:12.986Z" },
+    { url = "https://files.pythonhosted.org/packages/13/6f/175f21307af76ca5a87511aa71236070f09729df2e3f1d59e43fa0d4af8d/apify_client-3.6.1-py3-none-any.whl", hash = "sha256:6de883756697d96a2cf02d8c02f5512610a9684de6762c2257d3125b51bdf21d", size = 211532, upload-time = "2026-12-18T11:04:14.956Z" },
 ]
 
 [[package]]
@@ -464,7 +464,7 @@ wheels = [
 
 [[package]]
 name = "x-digest"
-version = "1.5.2"
+version = "1.5.3"
 source = { virtual = "." }
 dependencies = [
     { name = "apify-client" },
