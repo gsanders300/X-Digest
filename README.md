@@ -741,7 +741,7 @@ The private digest runs the latest release, so a new release goes live at its ne
 code change on the `main` branch of this repository does not change the private digest
 until it is released. A change to `private-digest.yml` on `main` does change it at the
 next run, without waiting for the tests. To go back to an older release, add
-`ref: v1.5.3` (the tag you want) under `with:` in the private workflow.
+`ref: v2.0.0` (the tag you want) under `with:` in the private workflow.
 
 To run the job on your computer, clone both repositories into the same parent folder. Put
 your `.env` file in the private folder, and run the script from that folder:
@@ -926,6 +926,7 @@ v1.2.2 used inline metadata, and the private digest can still run them.
 | `.github/workflows/digest.yml` | Runs the job in GitHub Actions. |
 | `.github/workflows/private-digest.yml` | Reusable workflow for a private handle repo. |
 | `.github/workflows/tests.yml` | Runs the tests in GitHub Actions. |
+| `.github/workflows/release.yml` | Creates a tagged GitHub release after Tests pass on `main`. |
 | `.github/workflows/dependabot-auto-merge.yml` | Increases the version and merges Dependabot pull requests. |
 | `.github/workflows/dependabot-watch.yml` | Opens an issue for a stuck Dependabot pull request. |
 | `.github/dependabot.yml` | Configures the weekly dependency updates. |
