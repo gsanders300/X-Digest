@@ -37,8 +37,8 @@ uv run --locked python -m unittest discover -s tests       # run the test suite
   find the dependencies.
 - Prefer `--input-file` for any iteration on parsing/rendering/email. Live runs call
   TwitterAPIs.com (`https://api.twitterapis.com/twitter/user/tweets`, pay-as-you-go at
-  $0.0008 per page) over stdlib `urllib.request` with no SDK dependency. It replaced Apify
-  (`xquik/x-tweet-scraper`) on 2026-12-26 after Xquik blocked Apify free-plan accounts.
+  $0.0008 per page) over stdlib `urllib.request` with no SDK dependency. Apify isn't an
+  alternative: its `xquik/x-tweet-scraper` actor blocks free-plan accounts.
 - `--input-file` **without** `--window-date` skips window filtering entirely (a replayed
   file may cover any period); dedup and the author allowlist still apply. Pass
   `--window-date YYYY-MM-DD` to force filtering to one UTC day.
@@ -57,7 +57,8 @@ to `template.html` beside `digest.py` (ships with the code). Keep that split: th
 repo depends on it.
 `GEMINI_API_KEY` (optional, never validated up front) turns on relevance ranking against
 `INTERESTS_FILE` (default `interests.txt`, working directory like `HANDLES_FILE`). The
-public repo ships no `interests.txt`: the owner's lives in the private repo.
+public repo ships no `interests.txt`. To turn ranking on in the private runner, add
+`interests.txt` to the private repo and pass `GEMINI_API_KEY` in its caller workflow.
 
 ## State and de-duplication
 
